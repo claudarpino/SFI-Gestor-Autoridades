@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
-from PySide6.QtCore import QSettings
+from PySide6.QtCore import QSettings, QTimer
 from PySide6.QtWidgets import QApplication
 from pymarc import parse_xml_to_array
 
@@ -165,5 +165,19 @@ class EntregaTest(unittest.TestCase):
             self.assertFalse(window.record_next.isEnabled())
             window.record_prev.click()
             self.assertEqual(window.records_table.rowCount(), 200)
+            window.show()
+            table = window.records_table
+            for _ in range(2):
+                observed = []
+                def inspect_dialog():
+                    dialog = window.records_panel.window()
+                    try:
+                        observed.append((table.viewport().isVisible(), table.rowAt(5), table.item(0, 2).text()))
+                    finally:
+                        dialog.accept()
+                QTimer.singleShot(30, inspect_dialog)
+                window.expand_button.click()
+                self.assertEqual(observed, [(True, 0, '0')])
+                self.assertTrue(table.isVisible())
         finally:
             window.close()
