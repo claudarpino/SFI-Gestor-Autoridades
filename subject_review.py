@@ -99,7 +99,10 @@ def preview_subject(db,mid,person,subs):
     for row in db.execute('SELECT DISTINCT field FROM occurrences WHERE candidate=?',(mid,)):
         tag,i1,i2,ss=json.loads(row['field'])
         extra=[[c,v] for c,v in ss if c in ('x','v','y','z','2','3','8')]
-        result.append('600 '+(p['ind'] or ' ').replace(' ','#')+i2.replace(' ','#')+' '+' '.join('
+        heading = ' '.join(chr(36)+code+' '+value for code,value in json.loads(p['heading'])+subs+extra)
+        result.append('600 '+(p['ind'] or ' ').replace(' ','#')+i2.replace(' ','#')+' '+heading)
+    return list(dict.fromkeys(result))
+
 def export_subject_proposals(db,path):
     """CSV de trabajo; no es un archivo MARC listo para aplicar a Koha."""
     count=0
@@ -117,8 +120,6 @@ def export_subject_proposals(db,path):
             proposed=json.dumps(['600',row['ind'],i2,json.loads(row['heading'])+json.loads(row['subdivisions'])+extra],ensure_ascii=False) if valid else ''
             w.writerow([row['candidate'],row['bib'],row['control'],row['title'],row['field'],proposed,row['person'],row['status'] if valid else 'REVISAR DESTINO',row['note']]);count+=1
     return count
-+c+' '+v for c,v in json.loads(p['heading'])+subs+extra))
-    return list(dict.fromkeys(result))
 
 def name_match(prefix,full):
     if _key(prefix)==_key(full):return 'Nombre coincidente'
