@@ -82,15 +82,15 @@ def scan_advanced(db,progress=lambda n:None):
     CREATE TABLE IF NOT EXISTS advanced_meta(key TEXT PRIMARY KEY,value TEXT);
     CREATE TABLE IF NOT EXISTS advanced_dismissed(a INTEGER,b INTEGER,heading_a TEXT,heading_b TEXT,PRIMARY KEY(a,b));
     """)
-    seen=set(); skipped=0
+    row_blocks={i:blocks(r) for i,r in rows.items()}
+    eligible={k for k,ids in bins.items() if len(ids)<=180}
+    skipped=len(bins)-len(eligible)
     with db:
         for t in ('advanced_pairs','advanced_geo','advanced_publishers','advanced_meta'):db.execute('DELETE FROM '+t)
-        for n,ids in enumerate(bins.values(),1):
-            if len(ids)>180:
-                skipped+=1;continue
+        for n,(key,ids) in enumerate(bins.items(),1):
+            if key not in eligible:continue
             for a,b in combinations(sorted(ids),2):
-                if (a,b) in seen:continue
-                seen.add((a,b))
+                if key!=min(row_blocks[a] & row_blocks[b] & eligible):continue
                 hit=compare(rows[a],rows[b])
                 if hit:db.execute('INSERT INTO advanced_pairs VALUES(?,?,?,?)',(a,b,*hit))
             if n%1000==0:progress(n)
