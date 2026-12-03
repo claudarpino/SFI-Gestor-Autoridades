@@ -7,6 +7,7 @@ from PySide6.QtWidgets import *
 from core import *
 from catalog_scan import scan, queue
 from diagnostic import diagnostics, HELP
+from advanced import scan_advanced, pair_queue, dismiss, restore_dismissed, safe_merge
 class Worker(QThread):
     progress=Signal(int); done=Signal(str)
     def __init__(self,db,path): super().__init__(); self.db=db; self.path=path
@@ -25,10 +26,21 @@ class ScanWorker(QThread):
         except Exception as e:self.done.emit('Error: '+str(e))
         finally:
             if d:d.close()
+class AdvancedWorker(QThread):
+    progress=Signal(int);done=Signal(str)
+    def __init__(self,path):super().__init__();self.path=path
+    def run(self):
+        d=None
+        try:
+            d=connect(self.path);n=scan_advanced(d,self.progress.emit);msg=f'Análisis avanzado: {n:,} candidatos.'
+        except Exception as e:msg='Error: '+str(e)
+        finally:
+            if d:d.close()
+        self.done.emit(msg)
 class Window(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle('SFI — Gestor de Autoridades 0.4.0')
+        self.setWindowTitle('SFI — Gestor de Autoridades 0.5.0')
         self.resize(1240,800); self.db=None; self.path=None; self.offset=0; self.worker=None; self.extra=False
         self.settings=QSettings('SFI','Autoridades')
         root=QWidget(); self.setCentralWidget(root); layout=QHBoxLayout(root)
@@ -36,7 +48,7 @@ class Window(QMainWindow):
         self.nav=QListWidget(); self.nav.setFixedWidth(205)
         self.nav.addItems(['Inicio']+list(TYPES.values())+['Materias compuestas','Editoriales','Series','Analiticas','Auditoria'])
         side.addWidget(QLabel('SFI  |  Biblioteca Emilio Carilla')); side.addWidget(self.nav)
-        for title,fn in [('Nuevo proyecto',self.new),('Abrir proyecto',self.open),('Importar catalogo',self.load),('Análisis global',self.global_scan),('Diagnóstico técnico',self.diagnostic_ui),('Ayuda MARC21',self.help_ui),('Progreso y auditoría',self.progress_ui),('Copia de seguridad',self.backup),('Tema claro / oscuro',self.theme)]:
+        for title,fn in [('Nuevo proyecto',self.new),('Abrir proyecto',self.open),('Importar catalogo',self.load),('Análisis global',self.global_scan),('Normalización avanzada',self.advanced_ui),('Diagnóstico técnico',self.diagnostic_ui),('Ayuda MARC21',self.help_ui),('Progreso y auditoría',self.progress_ui),('Copia de seguridad',self.backup),('Tema claro / oscuro',self.theme)]:
             b=QPushButton(title); b.clicked.connect(fn); side.addWidget(b)
         main=QVBoxLayout(); layout.addLayout(main,1)
         self.summary=QLabel('Crear o abrir un proyecto SQLite'); self.summary.setWordWrap(True); main.addWidget(self.summary)
@@ -103,6 +115,112 @@ class Window(QMainWindow):
         self.worker.done.connect(self.finished); self.worker.start()
     def finished(self,msg):
         self.centralWidget().setEnabled(True); self.statusBar().showMessage(msg); self.reset(); QMessageBox.information(self,'Importacion',msg)
+    def advanced_ui(self):
+        if not self.db:return self.error('Abrir un proyecto primero.')
+        dlg=QDialog(self);dlg.setWindowTitle('Normalización avanzada — propuestas locales');dlg.resize(1200,750)
+        l=QVBoxLayout(dlg)
+        info=QLabel('Coincidencias heurísticas, no identidades verificadas. Los puntos son prioridad de revisión, no porcentajes de certeza. Ningún cambio automático.');info.setWordWrap(True);l.addWidget(info)
+        stats=QLabel();stats.setWordWrap(True);l.addWidget(stats)
+        bar=QHBoxLayout();l.addLayout(bar)
+        run=QPushButton('Analizar catálogo');bar.addWidget(run)
+        mode=QComboBox();mode.addItems(['Variantes de autoridades','Posibles materias geográficas','Editoriales']);bar.addWidget(mode)
+        search=QLineEdit();search.setPlaceholderText('Buscar nombre o denominación');bar.addWidget(search,1)
+        level=QComboBox();level.addItems(['Toda prioridad','Alta (85+)','Media (75–84)','Exploratoria (<75)']);bar.addWidget(level)
+        table=QTableWidget(0,7);table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows);table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection);table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers);l.addWidget(table)
+        controls=QHBoxLayout();l.addLayout(controls)
+        prev=QPushButton('Anterior');nxt=QPushButton('Siguiente');review=QPushButton('Comparar / revisar');restore=QPushButton('Restaurar pares descartados');back=QPushButton('Deshacer fusión');export=QPushButton('Exportar resultados CSV');close=QPushButton('Cerrar')
+        for b in (prev,nxt,review,restore,back,export,close):controls.addWidget(b)
+        state={'rows':[],'page':0,'worker':None,'busy':False}
+        def render(*args):
+            table.setRowCount(0);state['rows']=[]
+            d=self.db
+            if not d.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='advanced_pairs'").fetchone():
+                stats.setText('Ejecutar el análisis para generar propuestas.');review.setEnabled(False);restore.setEnabled(False);export.setEnabled(False);return
+            pairs=list(pair_queue(d));geo=list(d.execute("""SELECT g.*,a.heading ha,b.heading hb FROM advanced_geo g JOIN candidates a ON a.id=g.matter JOIN candidates b ON b.id=g.place WHERE a.target IS NULL AND b.target IS NULL AND a.status<>'Descartado' AND b.status<>'Descartado'"""))
+            pubs=list(d.execute('SELECT * FROM advanced_publishers ORDER BY group_key,uses DESC'))
+            skipped=d.execute("SELECT value FROM advanced_meta WHERE key='skipped'").fetchone()
+            stats.setText(f'{len(pairs):,} pares pendientes | {len(geo):,} coincidencias geográficas | {len(pubs):,} denominaciones editoriales | bloques demasiado grandes omitidos: {skipped[0] if skipped else 0}. Reanalizar tras editar nombres.')
+            if mode.currentIndex()==0:
+                headers=['ID A','Encabezamiento A','ID B','Encabezamiento B','Prioridad','Usos A / B','Motivo']
+                rows=[(r['a'],display(r['ha']),r['b'],display(r['hb']),r['score'],f"{r['na']} / {r['nb']}",r['reason']) for r in pairs if level.currentIndex()==0 or (level.currentIndex()==1 and r['score']>=85) or (level.currentIndex()==2 and 75<=r['score']<85) or (level.currentIndex()==3 and r['score']<75)]
+            elif mode.currentIndex()==1:
+                headers=['ID materia','Materia 650','ID lugar','Nombre geográfico 651','Prioridad','Usos','Motivo']
+                rows=[(r['matter'],display(r['ha']),r['place'],display(r['hb']),'Revisión','',r['reason']) for r in geo]
+            else:
+                headers=['','Denominación original','','Grupo normalizado','','Usos','Motivo']
+                rows=[('',r['value'],'',r['group_key'],'',r['uses'],'Variación textual; comprobar editorial') for r in pubs]
+            q=norm(search.text());rows=[r for r in rows if q in norm(' '.join(map(str,r)))]
+            state['rows']=rows;state['headers']=headers;state['page']=min(state['page'],max(0,(len(rows)-1)//200))
+            table.setHorizontalHeaderLabels(headers)
+            start=state['page']*200
+            for i,row in enumerate(rows[start:start+200]):
+                table.insertRow(i)
+                for j,v in enumerate(row):
+                    cell=QTableWidgetItem(str(v));cell.setToolTip(str(v));table.setItem(i,j,cell)
+            for j in (1,3,6):table.horizontalHeader().setSectionResizeMode(j,QHeaderView.ResizeMode.Stretch)
+            prev.setEnabled(start>0);nxt.setEnabled(start+200<len(rows));review.setEnabled(bool(rows) and mode.currentIndex()!=2);restore.setEnabled(True);export.setEnabled(True)
+        def reset(*args):state['page']=0;render()
+        def step(n):state['page']+=n;render()
+        def done(msg):
+            state['busy']=False
+            for b in (run,mode,search,level,back,close):b.setEnabled(True)
+            render();QMessageBox.information(dlg,'SFI',msg)
+        def start():
+            state['busy']=True
+            for b in (run,mode,search,level,prev,nxt,review,restore,back,export,close):b.setEnabled(False)
+            w=AdvancedWorker(self.path);state['worker']=w;w.progress.connect(lambda n:stats.setText(f'Bloques procesados: {n:,}'));w.done.connect(done);w.start()
+        def compare_selected():
+            i=table.currentRow()
+            if i<0 or mode.currentIndex()==2:return
+            a=int(table.item(i,0).text());b=int(table.item(i,2).text())
+            if mode.currentIndex()==1:
+                self.compare_candidates(a,b,False,table.item(i,6).text())
+            else:self.compare_candidates(a,b,True,table.item(i,6).text())
+            render()
+        def restore_all():
+            if QMessageBox.question(dlg,'SFI','Volver a mostrar todos los pares descartados?')==QMessageBox.StandardButton.Yes:restore_dismissed(self.db);render()
+        def undo_here():
+            if QMessageBox.question(dlg,'SFI','Deshacer la última operación del historial general?')==QMessageBox.StandardButton.Yes:
+                if undo(self.db):render()
+        def save():
+            p,_=QFileDialog.getSaveFileName(dlg,'Exportar resultados filtrados','normalizacion.csv','CSV (*.csv)')
+            if p:
+                try:
+                    with open(p,'w',encoding='utf-8-sig',newline='') as f:
+                        w=csv.writer(f);w.writerow(state['headers']);w.writerows(state['rows'])
+                except Exception as e:self.error(e)
+        run.clicked.connect(start);mode.currentIndexChanged.connect(reset);search.textChanged.connect(reset);level.currentIndexChanged.connect(reset)
+        prev.clicked.connect(lambda:step(-1));nxt.clicked.connect(lambda:step(1));review.clicked.connect(compare_selected);restore.clicked.connect(restore_all);back.clicked.connect(undo_here);export.clicked.connect(save);close.clicked.connect(dlg.accept)
+        render();dlg.exec()
+        if state['worker'] and state['worker'].isRunning():state['worker'].wait()
+        self.refresh()
+    def compare_candidates(self,a,b,allow_merge,reason):
+        d=self.db
+        rows=[d.execute('SELECT * FROM candidates WHERE id=?',(i,)).fetchone() for i in (a,b)]
+        if not all(rows):return self.error('Candidatos no disponibles.')
+        dlg=QDialog(self);dlg.setWindowTitle('Comparador de encabezamientos');dlg.resize(1050,650);l=QVBoxLayout(dlg)
+        msg=QLabel(reason+'\nVerificar fuentes, identidad y registros asociados antes de decidir.');msg.setWordWrap(True);l.addWidget(msg)
+        cols=QHBoxLayout();l.addLayout(cols)
+        for r in rows:
+            e=QPlainTextEdit();e.setReadOnly(True);texts=[f"ID {r['id']} | {TYPES[r['kind']]} | {r['status']}",'Original: '+display(r['original']),'Actual: '+display(r['heading']),'Indicador: '+r['ind'],'Nota: '+r['note'],'','Registros asociados (primeros 30):']
+            texts.extend(f"{rec['bib']} | {rec['title']} | {rec['tag']}" for rec in d.execute('SELECT r.bib,r.title,o.tag FROM occurrences o JOIN records r ON r.id=o.record WHERE o.candidate=? LIMIT 30',(r['id'],)))
+            e.setPlainText('\n'.join(texts));cols.addWidget(e)
+        if allow_merge:
+            destination=QComboBox()
+            for r in rows:destination.addItem(f"Conservar ID {r['id']} — {display(r['heading'])}",r['id'])
+            l.addWidget(destination);note=QLineEdit();note.setPlaceholderText('Fuente o justificación bibliotecológica obligatoria');l.addWidget(note)
+            buttons=QHBoxLayout();l.addLayout(buttons)
+            merge_btn=QPushButton('Confirmar fusión local');skip=QPushButton('Descartar este par');buttons.addWidget(merge_btn);buttons.addWidget(skip)
+            def merge_now():
+                target=destination.currentData();source=b if target==a else a
+                if QMessageBox.question(dlg,'Confirmar','Confirmar que representan la misma autoridad? No se modifica Koha.')!=QMessageBox.StandardButton.Yes:return
+                try:safe_merge(d,source,target,note.text());dlg.accept()
+                except Exception as e:self.error(e)
+            def skip_now():
+                dismiss(d,min(a,b),max(a,b));dlg.accept()
+            merge_btn.clicked.connect(merge_now);skip.clicked.connect(skip_now)
+        else:l.addWidget(QLabel('Solo propuesta de auditoría: no se convierte 650 a 651 automáticamente.'))
+        close=QPushButton('Cerrar sin cambios');close.clicked.connect(dlg.reject);l.addWidget(close);dlg.exec()
     def help_ui(self):
         dlg=QDialog(self);dlg.setWindowTitle('Ayuda MARC21 — Administración y Catalogación');dlg.resize(800,650)
         l=QVBoxLayout(dlg);e=QPlainTextEdit(HELP);e.setReadOnly(True);l.addWidget(e)
