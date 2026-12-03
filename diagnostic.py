@@ -3,6 +3,7 @@ import tempfile, traceback, sqlite3, csv
 from pathlib import Path
 from core import connect, import_catalog, pack, unpack, edit, undo, export_marc, export_csv, save_subject_batch, subject_decision, preview_subject, name_match
 from catalog_scan import scan, queue
+from advanced import scan_advanced, pair_queue, compare, publisher_key, dismiss, restore_dismissed, safe_merge
 from pymarc import MARCReader, parse_xml_to_array
 
 HELP = """GUÍA DE TRABAJO SFI
@@ -96,5 +97,37 @@ def diagnostics(project=None):
                 try:require(other.execute('SELECT count(*) FROM records').fetchone()[0]==1,'Registro no persistido')
                 finally:other.close()
             check('Persistencia SQLite',persistence)
+            def advanced_test():
+                with d:
+                    for kind,ss,ind in [
+                        ('100',[['a','Ejemplo, A. M.']],'1'),
+                        ('100',[['a','Ejemplo, Ana María'],['d','1900-1980']],'1'),
+                        ('100',[['a','Ejemplo, Ana María'],['d','1920-1990']],'1'),
+                        ('110',[['a','Instituto Nacional de Estudios']],'2'),
+                        ('110',[['a','INE']],'2'),
+                        ('150',[['a','Ciudad Ficticia']],' '),
+                        ('151',[['a','Ciudad Ficticia']],' ')]:
+                        h=pack(ss);d.execute('INSERT INTO candidates(kind,original,ind,heading) VALUES(?,?,?,?)',(kind,h,ind,h))
+                    d.executemany("INSERT INTO extras VALUES('Editoriales',?,1)",[('Editorial Ejemplo',),('Ediciones Ejemplo',)])
+                scan_advanced(d)
+                pairs={(r['a'],r['b']) for r in pair_queue(d)}
+                require((1,4) in pairs,'No detectó iniciales compatibles')
+                require((5,6) not in pairs,'Sugirió fechas incompatibles')
+                require((7,8) in pairs,'No detectó sigla institucional')
+                require(d.execute('SELECT count(*) FROM advanced_geo').fetchone()[0]==1,'No detectó lugar')
+                require(d.execute('SELECT count(*) FROM advanced_publishers').fetchone()[0]==2,'No agrupó editoriales')
+                dismiss(d,1,4)
+                require((1,4) not in {(r['a'],r['b']) for r in pair_queue(d)},'No ocultó par descartado')
+                scan_advanced(d)
+                require((1,4) not in {(r['a'],r['b']) for r in pair_queue(d)},'No conservó descarte')
+                restore_dismissed(d)
+                require((1,4) in {(r['a'],r['b']) for r in pair_queue(d)},'No restauró par')
+                try:safe_merge(d,5,6,'Prueba')
+                except ValueError:pass
+                else:raise ValueError('Aceptó fusión incompatible')
+                safe_merge(d,4,1,'Fuente ficticia')
+                require(d.execute('SELECT target FROM candidates WHERE id=4').fetchone()[0]==1,'No fusionó')
+                require(undo(d) and d.execute('SELECT target FROM candidates WHERE id=4').fetchone()[0] is None,'No revirtió fusión')
+            check('Motor avanzado, fechas, siglas, geográficos, editoriales y reversión',advanced_test)
         finally:d.close()
     return results
