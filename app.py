@@ -130,7 +130,7 @@ class Window(QMainWindow):
         self.tabs.setCurrentIndex(1)
         if compound_subject(r):
             hits=subject_suggestions(self.db,r)
-            self.variants.setPlainText('No son variantes de autoridad. Posibles personas y subdivisiones (verificar):\n'.replace(chr(10),'\\n') if False else 'No son variantes de autoridad. Usar Revisar materia.\\n'+'\\n'.join(f'ID {i} | {display(h)} | {sub} | {why}' for i,h,sub,why in hits))
+            self.variants.setPlainText('No son variantes de autoridad. Usar Revisar materia.\n'+'\n'.join(f'ID {i} | {display(h)} | {sub} | {why}' for i,h,sub,why in hits))
             return
         base=norm(display(r['heading']))
         hits=[]
