@@ -4,6 +4,7 @@ from pathlib import Path
 from defusedxml.ElementTree import iterparse
 from pymarc import MARCReader, Record, Field, Subfield, XMLWriter
 from rapidfuzz import fuzz
+from subject_review import compound_subject, subject_decision, subject_suggestions, save_subject_review, export_subject_proposals
 
 TYPES = {'100':'Personas','110':'Entidades','111':'Congresos','130':'Titulos uniformes','148':'Cronologicos','150':'Materias','151':'Geograficos','155':'Genero y forma'}
 MAP = {str(t):str(a) for a,ts in [(100,[100,600,700,800]),(110,[110,610,710,810]),(111,[111,611,711,811]),(130,[130,630,730,830,240]),(148,[648]),(150,[650]),(151,[651]),(155,[655])] for t in ts}
@@ -21,6 +22,13 @@ def connect(path):
     CREATE INDEX IF NOT EXISTS occ_candidate ON occurrences(candidate);
     CREATE INDEX IF NOT EXISTS cand_kind ON candidates(kind,status);
     CREATE TABLE IF NOT EXISTS extras(kind TEXT, value TEXT, record INTEGER);
+    CREATE TABLE IF NOT EXISTS subject_reviews(
+        candidate INTEGER PRIMARY KEY REFERENCES candidates(id),
+        decision TEXT NOT NULL CHECK(decision IN ('tematica','personal')),
+        person INTEGER REFERENCES candidates(id),
+        subdivisions TEXT NOT NULL DEFAULT '[]',
+        note TEXT NOT NULL DEFAULT ''
+    );
     CREATE TABLE IF NOT EXISTS history(id INTEGER PRIMARY KEY, stamp TEXT DEFAULT CURRENT_TIMESTAMP, candidate INTEGER, old TEXT);
     """)
     db.create_function('norm',1,norm)
@@ -82,10 +90,17 @@ def import_catalog(db,path,progress=lambda n:None):
 def display(s): return ' '.join('$'+c+' '+v for c,v in unpack(s))
 def edit(db,id,heading,status,note='',target=None):
     row=db.execute('SELECT * FROM candidates WHERE id=?',(id,)).fetchone()
+    if row is None: raise ValueError('Candidato inexistente')
+    if compound_subject(row):
+        review=subject_decision(db,id)
+        if status=='Fusionado': raise ValueError('No fusionar materias compuestas como variantes de autoridad; revisar su estructura.')
+        if status=='Aprobado' and (not review or review['decision']!='tematica'):
+            raise ValueError('Revisar materia compuesta antes de aprobarla como autoridad tematica.')
     sub=unpack(heading)
     if not isinstance(sub,list) or any(not isinstance(x,list) or len(x)!=2 or x[0] not in CODES[row['kind']] or not isinstance(x[1],str) or not x[1].strip() for x in sub) or not any(c=='a' for c,v in sub): raise ValueError('Subcampos invalidos')
     if target is not None:
         other=db.execute('SELECT * FROM candidates WHERE id=?',(target,)).fetchone()
+        if other and compound_subject(other): raise ValueError('No fusionar hacia una materia compuesta; revisar su estructura.')
         if not other or target==id or other['kind']!=row['kind'] or other['target'] is not None or db.execute('SELECT 1 FROM candidates WHERE target=?',(id,)).fetchone(): raise ValueError('Fusion invalida')
     with db:
         db.execute('INSERT INTO history(candidate,old) VALUES(?,?)',(id,pack(dict(row))))
@@ -95,7 +110,13 @@ def undo(db):
     if not row:return False
     old=unpack(row['old'])
     with db:
-        db.execute('UPDATE candidates SET heading=?,status=?,note=?,target=? WHERE id=?',(old['heading'],old['status'],old['note'],old['target'],old['id']))
+        if old.get('_subject_review_event'):
+            db.execute('DELETE FROM subject_reviews WHERE candidate=?',(old['id'],))
+            previous=old['_subject_review']
+            if previous:
+                db.execute('INSERT INTO subject_reviews(candidate,decision,person,subdivisions,note) VALUES(?,?,?,?,?)',(previous['candidate'],previous['decision'],previous['person'],previous['subdivisions'],previous['note']))
+        else:
+            db.execute('UPDATE candidates SET heading=?,status=?,note=?,target=? WHERE id=?',(old['heading'],old['status'],old['note'],old['target'],old['id']))
         db.execute('DELETE FROM history WHERE id=?',(row['id'],))
     return True
 def export_csv(db,path):
@@ -105,7 +126,13 @@ def export_csv(db,path):
             w.writerow([r['id'],r['kind'],display(r['original']),display(r['heading']),r['status'],r['target'],r['note'],r['n']])
 def export_marc(db,path):
     from datetime import date
-    approved=list(db.execute("SELECT * FROM candidates WHERE status='Aprobado' AND target IS NULL"))
+    # A confirmed personal-subject proposal is not a separate 150 authority.
+    approved=list(db.execute("SELECT c.* FROM candidates c LEFT JOIN subject_reviews sr ON sr.candidate=c.id WHERE c.status='Aprobado' AND c.target IS NULL AND COALESCE(sr.decision,'')<>'personal'"))
+    blocked=[r['id'] for r in approved if compound_subject(r) and not subject_decision(db,r['id'])]
+    if blocked: raise ValueError('Revisar materias compuestas aprobadas antes de exportar (ID: '+', '.join(map(str,blocked[:20]))+')')
+    for r in approved:
+        for v in db.execute('SELECT * FROM candidates WHERE target=?',(r['id'],)):
+            if compound_subject(v): raise ValueError('Hay una fusion antigua de una materia compuesta (ID '+str(v['id'])+'); deshacer y revisar antes de exportar.')
     if not approved: raise ValueError('No hay autoridades aprobadas')
     seen=set()
     for r in approved:
