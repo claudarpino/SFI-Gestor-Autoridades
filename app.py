@@ -5,6 +5,7 @@ from PySide6.QtGui import QDesktopServices
 from urllib.parse import urlsplit, urlencode
 from PySide6.QtWidgets import *
 from core import *
+from catalog_scan import scan, queue
 class Worker(QThread):
     progress=Signal(int); done=Signal(str)
     def __init__(self,db,path): super().__init__(); self.db=db; self.path=path
@@ -13,10 +14,20 @@ class Worker(QThread):
             with connect(self.db) as d: n=import_catalog(d,self.path,self.progress.emit)
             self.done.emit('Importados '+str(n)+' registros')
         except Exception as e:self.done.emit('Error: '+str(e))
+class ScanWorker(QThread):
+    progress=Signal(int); done=Signal(str)
+    def __init__(self,path):super().__init__();self.path=path
+    def run(self):
+        d=None
+        try:
+            d=connect(self.path);n=scan(d,self.progress.emit);self.done.emit(f'Análisis completado: {n:,} candidatos examinados.')
+        except Exception as e:self.done.emit('Error: '+str(e))
+        finally:
+            if d:d.close()
 class Window(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle('SFI — Gestor de Autoridades 0.2.1')
+        self.setWindowTitle('SFI — Gestor de Autoridades 0.3.0')
         self.resize(1240,800); self.db=None; self.path=None; self.offset=0; self.worker=None; self.extra=False
         self.settings=QSettings('SFI','Autoridades')
         root=QWidget(); self.setCentralWidget(root); layout=QHBoxLayout(root)
@@ -24,7 +35,7 @@ class Window(QMainWindow):
         self.nav=QListWidget(); self.nav.setFixedWidth(205)
         self.nav.addItems(['Inicio']+list(TYPES.values())+['Materias compuestas','Editoriales','Series','Analiticas','Auditoria'])
         side.addWidget(QLabel('SFI  |  Biblioteca Emilio Carilla')); side.addWidget(self.nav)
-        for title,fn in [('Nuevo proyecto',self.new),('Abrir proyecto',self.open),('Importar catalogo',self.load),('Copia de seguridad',self.backup),('Tema claro / oscuro',self.theme)]:
+        for title,fn in [('Nuevo proyecto',self.new),('Abrir proyecto',self.open),('Importar catalogo',self.load),('Análisis global',self.global_scan),('Copia de seguridad',self.backup),('Tema claro / oscuro',self.theme)]:
             b=QPushButton(title); b.clicked.connect(fn); side.addWidget(b)
         main=QVBoxLayout(); layout.addLayout(main,1)
         self.summary=QLabel('Crear o abrir un proyecto SQLite'); self.summary.setWordWrap(True); main.addWidget(self.summary)
@@ -91,10 +102,85 @@ class Window(QMainWindow):
         self.worker.done.connect(self.finished); self.worker.start()
     def finished(self,msg):
         self.centralWidget().setEnabled(True); self.statusBar().showMessage(msg); self.reset(); QMessageBox.information(self,'Importacion',msg)
+    def global_scan(self):
+        if not self.db:return self.error('Abrir un proyecto primero.')
+        dlg=QDialog(self);dlg.setWindowTitle('Análisis global del catálogo');dlg.resize(1150,720)
+        l=QVBoxLayout(dlg)
+        info=QLabel('Las coincidencias son propuestas para revisar, no autoridades aprobadas. Volver a analizar después de editar o fusionar nombres.')
+        info.setWordWrap(True);l.addWidget(info)
+        stats=QLabel();l.addWidget(stats)
+        tools=QHBoxLayout();l.addLayout(tools)
+        run=QPushButton('Analizar todo el catálogo');tools.addWidget(run)
+        filterbox=QLineEdit();filterbox.setPlaceholderText('Filtrar nombre o materia');tools.addWidget(filterbox,1)
+        mode=QComboBox();mode.addItems(['Materias pendientes','Posibles duplicados']);tools.addWidget(mode)
+        table=QTableWidget(0,7);table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        l.addWidget(table,1)
+        bar=QHBoxLayout();l.addLayout(bar)
+        prev=QPushButton('Anterior');nxt=QPushButton('Siguiente');review=QPushButton('Ir al candidato');close=QPushButton('Cerrar')
+        for b in (prev,nxt,review,close):bar.addWidget(b)
+        state={'page':0,'rows':[],'worker':None}
+        def render(*args):
+            table.setRowCount(0)
+            d=self.db
+            exists=d.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='scan_matches'").fetchone()
+            if not exists:
+                stats.setText('Todavía no se ha analizado este proyecto.');review.setEnabled(False);return
+            q=norm(filterbox.text())
+            matches=list(queue(d))
+            reviewed=d.execute('SELECT count(*) FROM subject_reviews').fetchone()[0]
+            total=d.execute('SELECT count(*) FROM candidates').fetchone()[0]
+            dup=d.execute("SELECT count(*) FROM scan_duplicates s JOIN candidates c ON c.id=s.candidate WHERE c.target IS NULL AND c.status<>'Descartado'").fetchone()[0]
+            stats.setText(f'{total:,} candidatos | {reviewed:,} materias revisadas | {len(set(r["matter"] for r in matches)):,} materias pendientes con coincidencias | {dup:,} candidatos en grupos de duplicados')
+            if mode.currentIndex()==0:
+                table.setHorizontalHeaderLabels(['ID materia','Materia','ID persona','Persona propuesta','Subdivisión','Usos','Coincidencia'])
+                rows=[(r['matter'],display(r['matter_heading']),r['person'],display(r['person_heading']),r['suffix'],r['uses'],r['reason']+(' / AMBIGUA' if r['alternatives']>1 else '')) for r in matches if q in norm(r['matter_heading']+' '+r['person_heading'])]
+            else:
+                table.setHorizontalHeaderLabels(['ID candidato','Encabezamiento','Grupo','Tipo','Estado','Usos','Motivo'])
+                rows=[(r['id'],display(r['heading']),r['group_id'],TYPES[r['kind']],r['status'],r['n'],r['reason']) for r in d.execute("SELECT c.*,s.group_id,s.reason,(SELECT count(*) FROM occurrences WHERE candidate=c.id) n FROM scan_duplicates s JOIN candidates c ON c.id=s.candidate WHERE c.target IS NULL AND c.status<>'Descartado' ORDER BY s.group_id,c.id") if q in norm(r['heading'])]
+            state['rows']=rows
+            state['page']=min(state['page'],max(0,(len(rows)-1)//200))
+            start=state['page']*200
+            for row in rows[start:start+200]:
+                i=table.rowCount();table.insertRow(i)
+                for j,v in enumerate(row):
+                    c=QTableWidgetItem(str(v));c.setToolTip(str(v));table.setItem(i,j,c)
+            table.horizontalHeader().setSectionResizeMode(1,QHeaderView.ResizeMode.Stretch)
+            if mode.currentIndex()==0:table.horizontalHeader().setSectionResizeMode(3,QHeaderView.ResizeMode.Stretch)
+            prev.setEnabled(start>0);nxt.setEnabled(start+200<len(rows));review.setEnabled(bool(rows))
+        def reset(*args):state['page']=0;render()
+        def step(n):state['page']=max(0,state['page']+n);render()
+        def finished(msg):
+            run.setEnabled(True);close.setEnabled(True);mode.setEnabled(True);filterbox.setEnabled(True);render();QMessageBox.information(dlg,'SFI',msg)
+        def start():
+            run.setEnabled(False);close.setEnabled(False);mode.setEnabled(False);filterbox.setEnabled(False);review.setEnabled(False);prev.setEnabled(False);nxt.setEnabled(False)
+            w=ScanWorker(self.path);state['worker']=w
+            w.progress.connect(lambda n:stats.setText(f'Analizando {n:,} candidatos…'))
+            w.done.connect(finished);w.start()
+        def go():
+            i=table.currentRow()
+            if i<0:return
+            cid=int(table.item(i,0).text())
+            r=self.db.execute('SELECT kind,heading FROM candidates WHERE id=?',(cid,)).fetchone()
+            if not r:return
+            dlg.accept()
+            nav=TYPES[r['kind']]
+            hits=self.nav.findItems(nav,Qt.MatchFlag.MatchExactly)
+            if hits:self.nav.setCurrentItem(hits[0])
+            self.status.setCurrentText('Todos')
+            self.search.setText(display(r['heading']).split(' ',1)[-1].split(' $',1)[0])
+            for i in range(self.table.rowCount()):
+                if self.table.item(i,0).text()==str(cid):self.table.selectRow(i);break
+        run.clicked.connect(start);close.clicked.connect(dlg.reject);review.clicked.connect(go)
+        prev.clicked.connect(lambda:step(-1));nxt.clicked.connect(lambda:step(1))
+        filterbox.textChanged.connect(reset);mode.currentIndexChanged.connect(reset)
+        render();dlg.exec()
+        if state['worker'] and state['worker'].isRunning():state['worker'].wait()
     def theme(self):
         self.dark=not self.dark
         bg,fg,panel=('#14232d','#ecf3f6','#203744') if self.dark else ('#eef3f7','#18333e','#ffffff')
-        self.setStyleSheet(f'QWidget{{background:{bg};color:{fg};font-size:13px}} QPushButton{{background:#075467;color:white;padding:8px;border-radius:5px}} QLineEdit,QTableWidget,QPlainTextEdit,QComboBox,QListWidget{{background:{panel};color:{fg};padding:5px}} QHeaderView::section{{background:#075467;color:white;padding:6px}} QTableWidget::item:selected,QListWidget::item:selected{{background:#167e92;color:white}}')
+        self.setStyleSheet(f'QWidget{{background:{bg};color:{fg};font-size:13px}} QPushButton{{background:#075467;color:white;padding:8px;border-radius:5px}} QPushButton:disabled{{background:#59656b;color:#b9c1c5}} QLineEdit,QTableWidget,QPlainTextEdit,QComboBox,QListWidget{{background:{panel};color:{fg};padding:5px}} QHeaderView::section{{background:#075467;color:white;padding:6px}} QTableWidget::item:selected,QListWidget::item:selected{{background:#167e92;color:white}}')
     def reset(self,*args):self.offset=0; self.refresh()
     def page(self,n):self.offset=max(0,self.offset+n*200);self.refresh()
     def refresh(self):
@@ -238,6 +324,9 @@ class Window(QMainWindow):
         controls=QHBoxLayout();l.addLayout(controls)
         allbox=QCheckBox('Seleccionar todas');controls.addWidget(allbox)
         count=QLabel();controls.addWidget(count,1)
+        bulk=QComboBox();bulk.addItem('Asignar tipo…','')
+        for k,v in SUBDIVISION_LABELS.items():bulk.addItem(chr(36)+k+' — '+v,k)
+        controls.addWidget(bulk);apply=QPushButton('Aplicar a marcadas');controls.addWidget(apply)
         table=QTableWidget(0,7);table.setHorizontalHeaderLabels(['Incluir','ID','Materia original','Usos','Tipo de subdivisión','Texto propuesto','Nota / fuente'])
         table.setWordWrap(True);table.horizontalHeader().setSectionResizeMode(2,QHeaderView.ResizeMode.Stretch);table.horizontalHeader().setSectionResizeMode(5,QHeaderView.ResizeMode.Stretch)
         for j,w in [(0,65),(1,65),(3,55),(4,170),(6,135)]:table.setColumnWidth(j,w)
@@ -272,19 +361,28 @@ class Window(QMainWindow):
         buttons.accepted.connect(dlg.accept);buttons.rejected.connect(dlg.reject);l.addWidget(buttons)
         def update(*args):
             active=[e for e in entries if e[2].isChecked()]
-            lines=[];valid=bool(active)
+            lines=[];ready=[]
             for mid,uses,ch,code,val,note in active:
                 c=code.currentData();v=val.text().strip()
                 if not c or not v:
-                    valid=False;lines.append(f'ID {mid}: elegir tipo y texto de subdivisión.');continue
-                try:lines.extend(f'ID {mid} | {line}' for line in preview_subject(self.db,mid,person,[[c,v]]))
-                except Exception as ex:valid=False;lines.append(str(ex))
-            count.setText(f'{len(active)} materias | {sum(e[1] for e in active)} apariciones')
+                    lines.append(f'ID {mid}: elegir tipo y texto de subdivisión.');continue
+                try:
+                    lines.extend(f'ID {mid} | {line}' for line in preview_subject(self.db,mid,person,[[c,v]]));ready.append(mid)
+                except Exception as ex:lines.append(str(ex))
+            count.setText(f'{len(ready)} listas | {len(active)-len(ready)} incompletas | {sum(e[1] for e in active)} usos')
+            count.ready=ready
+            buttons.button(QDialogButtonBox.StandardButton.Save).setText(f'Guardar {len(ready)} propuestas válidas')
             preview.setPlainText('\n'.join(lines))
-            buttons.button(QDialogButtonBox.StandardButton.Save).setEnabled(valid)
+            buttons.button(QDialogButtonBox.StandardButton.Save).setEnabled(bool(ready))
         def toggle(checked):
             for e in entries:e[2].blockSignals(True);e[2].setChecked(checked);e[2].blockSignals(False)
             update()
+        def apply_type():
+            if not bulk.currentData():return
+            for e in entries:
+                if e[2].isChecked():e[3].setCurrentIndex(e[3].findData(bulk.currentData()))
+            update()
+        apply.clicked.connect(apply_type)
         allbox.toggled.connect(toggle)
         for mid,uses,ch,code,val,note in entries:
             ch.toggled.connect(update);code.currentIndexChanged.connect(update);val.textChanged.connect(update)
@@ -292,7 +390,9 @@ class Window(QMainWindow):
         update()
         if dlg.exec():
             try:
-                batch=[(mid,[[code.currentData(),val.text().strip()]],note.text()) for mid,uses,ch,code,val,note in entries if ch.isChecked()]
+                batch=[(mid,[[code.currentData(),val.text().strip()]],note.text()) for mid,uses,ch,code,val,note in entries if ch.isChecked() and mid in count.ready]
+                if len(batch)<sum(e[2].isChecked() for e in entries):
+                    if QMessageBox.question(self,'Guardar parcialmente','Guardar solo las propuestas completas y dejar las demás pendientes?')!=QMessageBox.StandardButton.Yes:return
                 n=save_subject_batch(self.db,person,batch)
                 self.find_related();QMessageBox.information(self,'SFI',f'{n} propuestas guardadas. Deshacer revierte el lote completo.')
             except Exception as e:self.error(e)
