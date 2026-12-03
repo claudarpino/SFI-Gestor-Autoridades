@@ -1,5 +1,6 @@
 """Diagnóstico aislado: no escribe en el catálogo del usuario."""
 import tempfile, traceback, sqlite3, csv
+from contextlib import closing
 from pathlib import Path
 from core import connect, import_catalog, pack, unpack, edit, undo, export_marc, export_csv, save_subject_batch, subject_decision, preview_subject, name_match
 from catalog_scan import scan, queue
@@ -44,7 +45,7 @@ def diagnostics(project=None):
         if not value:raise ValueError(message)
     if project:
         def integrity():
-            with sqlite3.connect(Path(project).resolve().as_uri()+'?mode=ro',uri=True) as d:
+            with closing(sqlite3.connect(Path(project).resolve().as_uri()+'?mode=ro',uri=True)) as d:
                 require(d.execute('PRAGMA quick_check').fetchall()==[('ok',)],'SQLite informa inconsistencias')
                 require(not d.execute('PRAGMA foreign_key_check').fetchone(),'Referencias inconsistentes')
         check('Integridad de la base real (solo lectura)',integrity)

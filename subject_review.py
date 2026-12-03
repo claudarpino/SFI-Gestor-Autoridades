@@ -3,12 +3,17 @@ Nunca modifica los registros bibliográficos ni supone equivalencia de identidad
 """
 import re, json, csv, unicodedata
 from collections import defaultdict
+from functools import lru_cache
+from project_io import export_file
 
+@lru_cache(maxsize=8192)
 def _a(heading):
     return next((v for c,v in json.loads(heading) if c=='a'),'')
+@lru_cache(maxsize=8192)
 def _key(s):
     s=''.join(c for c in unicodedata.normalize('NFKD',s.casefold()) if not unicodedata.combining(c))
     return ' '.join(re.findall(r'[^\W_]+',s,re.UNICODE))
+@lru_cache(maxsize=8192)
 def _initials(s):
     if ',' not in s:return ''
     surname,given=s.split(',',1)
@@ -106,7 +111,7 @@ def preview_subject(db,mid,person,subs):
 def export_subject_proposals(db,path):
     """CSV de trabajo; no es un archivo MARC listo para aplicar a Koha."""
     count=0
-    with open(path,'w',encoding='utf-8-sig',newline='') as f:
+    with export_file(db,path,'w',encoding='utf-8-sig',newline='') as f:
         w=csv.writer(f);w.writerow(['Candidato','ID Koha','001','Titulo','Campo original JSON','Propuesta 600 JSON','ID persona','Estado persona','Nota'])
         rows=db.execute("""SELECT sr.*,p.heading,p.ind,p.status,p.target,p.kind,r.bib,r.control,r.title,o.field
           FROM subject_reviews sr JOIN candidates p ON p.id=sr.person
@@ -131,21 +136,3 @@ def name_match(prefix,full):
     if all(x==y or (len(x)==1 and y.startswith(x)) for x,y in zip(left,right)) and any(len(x)==1 for x in left):
         return 'Iniciales compatibles: verificar identidad'
     return ''
-
-def export_subject_proposals(db,path):
-    """CSV de trabajo; no es un archivo MARC listo para aplicar a Koha."""
-    count=0
-    with open(path,'w',encoding='utf-8-sig',newline='') as f:
-        w=csv.writer(f);w.writerow(['Candidato','ID Koha','001','Titulo','Campo original JSON','Propuesta 600 JSON','ID persona','Estado persona','Nota'])
-        rows=db.execute("""SELECT sr.*,p.heading,p.ind,p.status,p.target,p.kind,r.bib,r.control,r.title,o.field
-          FROM subject_reviews sr JOIN candidates p ON p.id=sr.person
-          JOIN occurrences o ON o.candidate=sr.candidate JOIN records r ON r.id=o.record
-          WHERE sr.decision='personal' ORDER BY sr.candidate,r.id""")
-        for row in rows:
-            tag,i1,i2,ss=json.loads(row['field'])
-            valid=row['target'] is None and row['kind']=='100' and row['status']!='Descartado'
-            # Retain existing subdivisions and source; old control links must be verified.
-            extra=[[c,v] for c,v in ss if c in ('x','v','y','z','2','3','8')]
-            proposed=json.dumps(['600',row['ind'],i2,json.loads(row['heading'])+json.loads(row['subdivisions'])+extra],ensure_ascii=False) if valid else ''
-            w.writerow([row['candidate'],row['bib'],row['control'],row['title'],row['field'],proposed,row['person'],row['status'] if valid else 'REVISAR DESTINO',row['note']]);count+=1
-    return count

@@ -1,12 +1,17 @@
 """Heuristic suggestions only. No changes to source records or authority decisions."""
 import json,re,csv
+from functools import lru_cache
 from collections import defaultdict
 from itertools import combinations
 from rapidfuzz import fuzz
 from subject_review import _key,_a,_initials,name_match,compound_subject
 
 def parts(row):
-    return json.loads(row['heading'])
+    return parsed_heading(row['heading'])
+
+@lru_cache(maxsize=8192)
+def parsed_heading(heading):
+    return tuple(tuple(pair) for pair in json.loads(heading))
 
 def dates(row):
     return set(re.findall(r'\b\d{4}\b',' '.join(v for c,v in parts(row) if c=='d')))
@@ -26,7 +31,7 @@ def compare(a,b):
     if a['kind']=='100':
         raw_a=' '.join(v for c,v in parts(a) if c=='d')
         raw_b=' '.join(v for c,v in parts(b) if c=='d')
-        if raw_a and raw_b and _key(raw_a)!=_key(raw_b):
+        if raw_a and raw_b and normalize_date(raw_a)!=normalize_date(raw_b):
             return None # conservative, including partial or conflicting dates
     elif [(c,_key(v)) for c,v in parts(a) if c=='d']!=[(c,_key(v)) for c,v in parts(b) if c=='d']:return None
     if k==l:
@@ -44,6 +49,9 @@ def compare(a,b):
         if min(len(k),len(l))>=9 and ratio>=93:
             return (72,'Similitud ortográfica %.0f%%; no demuestra equivalencia'%ratio)
     return None
+
+def normalize_date(value):
+    return ''.join(value.casefold().split()).replace('–', '-').replace('—', '-')
 
 def acronym(s):
     words=[w for w in s.split() if w not in ('de','del','la','las','el','los','y','the','of')]
@@ -72,8 +80,9 @@ def publisher_key(s):
 def scan_advanced(db,progress=lambda n:None):
     rows={r['id']:r for r in db.execute("SELECT * FROM candidates WHERE target IS NULL AND status<>'Descartado'") if not compound_subject(r)}
     bins=defaultdict(list);geo=defaultdict(list)
+    row_blocks = {i: blocks(r) for i, r in rows.items()}
     for i,r in rows.items():
-        for key in blocks(r):bins[key].append(i)
+        for key in row_blocks[i]:bins[key].append(i)
         if r['kind']=='151':geo[_key(_a(r['heading']))].append(i)
     db.executescript("""
     CREATE TABLE IF NOT EXISTS advanced_pairs(a INTEGER,b INTEGER,score INTEGER,reason TEXT,PRIMARY KEY(a,b));
@@ -82,7 +91,6 @@ def scan_advanced(db,progress=lambda n:None):
     CREATE TABLE IF NOT EXISTS advanced_meta(key TEXT PRIMARY KEY,value TEXT);
     CREATE TABLE IF NOT EXISTS advanced_dismissed(a INTEGER,b INTEGER,heading_a TEXT,heading_b TEXT,PRIMARY KEY(a,b));
     """)
-    row_blocks={i:blocks(r) for i,r in rows.items()}
     eligible={k for k,ids in bins.items() if len(ids)<=180}
     skipped=len(bins)-len(eligible)
     with db:

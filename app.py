@@ -1,4 +1,5 @@
 import sys, os, sqlite3, json
+from contextlib import closing
 from pathlib import Path
 from PySide6.QtCore import Qt, QThread, Signal, QSettings, QUrl
 from PySide6.QtGui import QDesktopServices
@@ -6,6 +7,7 @@ from urllib.parse import urlsplit, urlencode
 from PySide6.QtWidgets import *
 from core import *
 from catalog_scan import scan, queue
+from cotejo import compare_authorities, compare_titles
 from diagnostic import diagnostics, HELP
 from advanced import scan_advanced, pair_queue, dismiss, restore_dismissed, safe_merge
 class Worker(QThread):
@@ -13,7 +15,7 @@ class Worker(QThread):
     def __init__(self,db,path): super().__init__(); self.db=db; self.path=path
     def run(self):
         try:
-            with connect(self.db) as d: n=import_catalog(d,self.path,self.progress.emit)
+            with closing(connect(self.db)) as d: n=import_catalog(d,self.path,self.progress.emit)
             self.done.emit('Importados '+str(n)+' registros')
         except Exception as e:self.done.emit('Error: '+str(e))
 class ScanWorker(QThread):
@@ -38,11 +40,11 @@ class AdvancedWorker(QThread):
             if d:d.close()
         self.done.emit(msg)
 class Window(QMainWindow):
-    def __init__(self):
+    def __init__(self, settings=None):
         super().__init__()
-        self.setWindowTitle('SFI — Gestor de Autoridades 0.5.0')
+        self.setWindowTitle('SFI — Gestor de Autoridades 0.5.1')
         self.resize(1240,800); self.db=None; self.path=None; self.offset=0; self.worker=None; self.extra=False
-        self.settings=QSettings('SFI','Autoridades')
+        self.settings=settings if settings is not None else QSettings('SFI','Autoridades')
         root=QWidget(); self.setCentralWidget(root); layout=QHBoxLayout(root)
         side=QVBoxLayout(); layout.addLayout(side)
         self.nav=QListWidget(); self.nav.setFixedWidth(205)
@@ -51,13 +53,21 @@ class Window(QMainWindow):
         for title,fn in [('Nuevo proyecto',self.new),('Abrir proyecto',self.open),('Importar catalogo',self.load),('Análisis global',self.global_scan),('Normalización avanzada',self.advanced_ui),('Diagnóstico técnico',self.diagnostic_ui),('Ayuda MARC21',self.help_ui),('Progreso y auditoría',self.progress_ui),('Copia de seguridad',self.backup),('Tema claro / oscuro',self.theme)]:
             b=QPushButton(title); b.clicked.connect(fn); side.addWidget(b)
         main=QVBoxLayout(); layout.addLayout(main,1)
+        for label, action in [('Cotejar autoridades MARC', self.authority_report), ('Cotejar series o analíticas', self.title_report)]:
+            button = QPushButton(label)
+            button.clicked.connect(action)
+            side.addWidget(button)
         self.summary=QLabel('Crear o abrir un proyecto SQLite'); self.summary.setWordWrap(True); main.addWidget(self.summary)
         filters=QHBoxLayout(); main.addLayout(filters)
         self.search=QLineEdit(); self.search.setPlaceholderText('Buscar encabezamiento, sin distinguir acentos'); filters.addWidget(self.search,1)
         self.status=QComboBox(); self.status.addItems(['Todos','Pendiente','Aprobado','Descartado','Fusionado']); filters.addWidget(self.status)
         self.table=QTableWidget(0,5); self.table.setHorizontalHeaderLabels(['ID','Tipo','Encabezamiento','Apariciones','Estado']); self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows); self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection); self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers); self.table.horizontalHeader().setSectionResizeMode(2,QHeaderView.ResizeMode.Stretch); self.table.setColumnWidth(4,175); self.table.setWordWrap(True); main.addWidget(self.table,3)
         actions=QHBoxLayout(); main.addLayout(actions)
-        for title,fn in [('Anterior',lambda:self.page(-1)),('Siguiente',lambda:self.page(1)),('Editar / validar',self.change),('Variantes',self.similar),('Registros',self.detail),('Revisar materia',self.review_subject),('Fusionar',self.merge),('Deshacer',self.undo),('CSV',self.csv),('MARC',self.marc)]:
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        approve = QPushButton('Aprobar selección')
+        approve.clicked.connect(self.approve_selection)
+        actions.addWidget(approve)
+        for title,fn in [('Anterior',lambda:self.page(-1)),('Siguiente',lambda:self.page(1)),('Editar / validar',self.change),('Variantes',self.similar),('Registros',lambda:self.detail()),('Revisar materia',self.review_subject),('Fusionar',self.merge),('Deshacer',self.undo),('CSV',self.csv),('MARC',self.marc)]:
             b=QPushButton(title); b.clicked.connect(fn); actions.addWidget(b)
         self.tabs=QTabWidget(); main.addWidget(self.tabs,2)
         self.details=QPlainTextEdit(); self.details.setReadOnly(True)
@@ -70,6 +80,16 @@ class Window(QMainWindow):
         self.records_table.horizontalHeader().setSectionResizeMode(2,QHeaderView.ResizeMode.Stretch)
         self.records_table.setColumnWidth(4,220);self.records_table.setColumnWidth(6,250)
         rp.addWidget(self.records_table,1)
+        self.record_offset = 0
+        self.record_page = QLabel()
+        self.record_prev = QPushButton('Registros anteriores')
+        self.record_next = QPushButton('Registros siguientes')
+        pages = QHBoxLayout()
+        rp.addLayout(pages)
+        for widget in (self.record_prev, self.record_page, self.record_next):
+            pages.addWidget(widget)
+        self.record_prev.clicked.connect(lambda: self.detail(self.record_offset - 200))
+        self.record_next.clicked.connect(lambda: self.detail(self.record_offset + 200))
         tools=QHBoxLayout();rp.addLayout(tools)
         for label,fn in [('Abrir en Koha',self.open_koha),('Configurar URL Koha',self.configure_koha),('Ver ejemplares / MARC',self.record_info)]:
             b=QPushButton(label);b.clicked.connect(fn);tools.addWidget(b)
@@ -96,8 +116,12 @@ class Window(QMainWindow):
         if last and Path(last).exists(): self.attach(last)
     def error(self,e): QMessageBox.warning(self,'SFI',str(e))
     def attach(self,p):
+        try:
+            project = connect(p)
+        except (sqlite3.Error, ValueError, OSError) as exc:
+            return self.error(exc)
         if self.db:self.db.close()
-        self.db=connect(p); self.path=p; self.settings.setValue('project',p); self.reset()
+        self.db=project; self.path=p; self.settings.setValue('project',p); self.reset()
     def new(self):
         p,_=QFileDialog.getSaveFileName(self,'Nuevo proyecto','','SQLite (*.sqlite)')
         if p:
@@ -186,7 +210,7 @@ class Window(QMainWindow):
             p,_=QFileDialog.getSaveFileName(dlg,'Exportar resultados filtrados','normalizacion.csv','CSV (*.csv)')
             if p:
                 try:
-                    with open(p,'w',encoding='utf-8-sig',newline='') as f:
+                    with export_file(self.db,p,'w',encoding='utf-8-sig',newline='') as f:
                         w=csv.writer(f);w.writerow(state['headers']);w.writerows(state['rows'])
                 except Exception as e:self.error(e)
         run.clicked.connect(start);mode.currentIndexChanged.connect(reset);search.textChanged.connect(reset);level.currentIndexChanged.connect(reset)
@@ -260,7 +284,7 @@ class Window(QMainWindow):
             path,_=QFileDialog.getSaveFileName(dlg,'Auditoría','auditoria.csv','CSV (*.csv)')
             if not path:return
             try:
-                with open(path,'w',encoding='utf-8-sig',newline='') as f:
+                with export_file(self.db,path,'w',encoding='utf-8-sig',newline='') as f:
                     w=csv.writer(f);w.writerow(['Fecha','Candidato','Estado anterior (JSON)'])
                     w.writerows(d.execute('SELECT stamp,candidate,old FROM history ORDER BY id'))
                 QMessageBox.information(dlg,'SFI','Auditoría exportada.')
@@ -390,7 +414,7 @@ class Window(QMainWindow):
         else:
             kind=next((k for k,v in TYPES.items() if v==nav),'')
             if nav=='Materias compuestas':kind='150'
-            rows=d.execute("""SELECT c.*, (SELECT count(*) FROM occurrences o WHERE o.candidate=c.id) n FROM candidates c WHERE (?='' OR kind=?) AND (?='Todos' OR status=?) AND instr(norm(heading),?)>0 AND (?=0 OR original LIKE '%-%' OR original LIKE '%–%' OR original LIKE '%—%') ORDER BY n DESC,id LIMIT 200 OFFSET ?""",(kind,kind,self.status.currentText(),self.status.currentText(),q,int(nav=='Materias compuestas'),self.offset))
+            rows=d.execute("""SELECT c.*, (SELECT count(*) FROM occurrences o WHERE o.candidate=c.id) n FROM candidates c WHERE (?='' OR kind=?) AND (?='Todos' OR status=?) AND (?='' OR instr(norm(heading),?)>0) AND (?=0 OR original LIKE '%-%' OR original LIKE '%–%' OR original LIKE '%—%') ORDER BY n DESC,id LIMIT 200 OFFSET ?""",(kind,kind,self.status.currentText(),self.status.currentText(),q,q,int(nav=='Materias compuestas'),self.offset))
             data=[]
             for r in rows:
                 status=r['status']
@@ -407,7 +431,11 @@ class Window(QMainWindow):
         if i<0 or self.extra or self.table.item(i,0) is None:return None
         try:return int(self.table.item(i,0).text())
         except ValueError:return None
-    def detail(self):
+    def detail(self, offset=0):
+        self.record_offset = max(0, offset)
+        self.record_prev.setEnabled(False)
+        self.record_next.setEnabled(False)
+        self.record_page.clear()
         id=self.selected()
         self.records_table.setRowCount(0);self.related_table.setRowCount(0)
         self.details.clear()
@@ -419,7 +447,10 @@ class Window(QMainWindow):
         distinct=self.db.execute('SELECT count(DISTINCT record) FROM occurrences WHERE candidate IN (SELECT id FROM candidates WHERE id=? OR target=?)',ids).fetchone()[0]
         self.tabs.setCurrentIndex(0);self.variants.clear()
         self.details.setPlainText(display(r['heading'])+' | '+str(distinct)+' registros / '+str(total)+' apariciones | '+ ' · '.join(f'{t}: {n}' for t,n in counts)+'\nNota: '+r['note']+'\nInventarios del XML importado (no datos en tiempo real).')
-        rows=self.db.execute('SELECT r.id,r.bib,r.control,r.title,r.fields,o.tag,o.field FROM occurrences o JOIN records r ON r.id=o.record WHERE o.candidate IN (SELECT id FROM candidates WHERE id=? OR target=?) ORDER BY r.id,o.tag',ids)
+        rows=self.db.execute('SELECT r.id,r.bib,r.control,r.title,r.fields,o.tag,o.field FROM occurrences o JOIN records r ON r.id=o.record WHERE o.candidate IN (SELECT id FROM candidates WHERE id=? OR target=?) ORDER BY r.id,o.tag,o.rowid LIMIT 200 OFFSET ?',(*ids,self.record_offset))
+        self.record_prev.setEnabled(self.record_offset > 0)
+        self.record_next.setEnabled(self.record_offset + 200 < total)
+        self.record_page.setText(f'{self.record_offset + 1}–{min(total,self.record_offset + 200)} de {total}' if total else 'Sin apariciones')
         self.records_table.setSortingEnabled(False)
         for rec in rows:
             fs=unpack(rec['fields']); items=[ss for t,_,__,ss in fs if t=='952']
@@ -453,6 +484,37 @@ class Window(QMainWindow):
             lines.append(t+' '+i1+i2+' '+(' '.join(v for c,v in ss) if t<'010' else display(pack(ss))))
         e.setPlainText(r['title']+'\n\n'+'\n'.join(lines));l.addWidget(e)
         b=QPushButton('Cerrar');b.clicked.connect(dlg.accept);l.addWidget(b);dlg.exec()
+    def approve_selection(self):
+        if not self.db or self.extra:return self.error('Seleccionar candidatos pendientes.')
+        selection = []
+        labels = []
+        for index in self.table.selectionModel().selectedRows():
+            cid = int(self.table.item(index.row(), 0).text())
+            row = self.db.execute('SELECT kind,heading,status FROM candidates WHERE id=?', (cid,)).fetchone()
+            if not row or row['status'] != 'Pendiente':
+                return self.error(f'El candidato {cid} ya fue revisado.')
+            selection.append((cid,row['heading']))
+            labels.append(f"{cid} · {TYPES[row['kind']]} · {display(row['heading'])}")
+        if not selection:return self.error('Seleccionar una o más filas con Ctrl o Mayús.')
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f'Aprobar {len(selection)} encabezamientos')
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel('Confirmar que se verificaron las formas que figuran abajo. Deshacer revierte una aprobación por vez.'))
+        preview = QPlainTextEdit('\n'.join(labels))
+        preview.setReadOnly(True)
+        layout.addWidget(preview)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec():
+            try:
+                count = approve_selected(self.db,selection)
+                self.refresh()
+                self.statusBar().showMessage(f'{count} encabezamientos aprobados.')
+            except (ValueError,sqlite3.Error) as exc:
+                self.error(exc)
+
     def change(self):
         id=self.selected()
         if id is None:return
@@ -671,16 +733,54 @@ class Window(QMainWindow):
         if p:
             try: n=export_marc(self.db,p); QMessageBox.information(self,'SFI',f'{n} autoridades exportadas')
             except Exception as e:self.error(e)
+    def authority_report(self):
+        if not self.db:return self.error('Abrir un proyecto primero.')
+        source, _ = QFileDialog.getOpenFileName(self, 'Autoridades de referencia', '', 'MARC (*.xml *.marcxml *.mrc *.iso *.marc)')
+        if source:
+            self.comparison_report('cotejo_autoridades.csv', compare_authorities, source)
+
+    def title_report(self):
+        if not self.db:return self.error('Abrir un proyecto primero.')
+        kind, ok = QInputDialog.getItem(self, 'Cotejo de títulos', 'Comparar menciones de', ['Series', 'Analiticas'], 0, False)
+        if ok:
+            self.comparison_report('cotejo_titulos.csv', compare_titles, kind)
+
+    def comparison_report(self, filename, compare, source):
+        path, _ = QFileDialog.getSaveFileName(self, 'Guardar informe de coincidencias textuales', filename, 'CSV (*.csv)')
+        if path:
+            try:
+                count = compare(self.db, source, path)
+                self.statusBar().showMessage(f'{count:,} entradas cotejadas. Informe guardado.')
+            except Exception as exc:
+                self.error(exc)
+
     def backup(self):
         if not self.db:return
         p,_=QFileDialog.getSaveFileName(self,'Copia SQLite','respaldo.sqlite','SQLite (*.sqlite)')
         if p:
             if Path(p).exists():return self.error('Elegir un archivo nuevo')
-            with sqlite3.connect(p) as dest:self.db.backup(dest)
+            try:
+                with closing(sqlite3.connect(p)) as dest:
+                    self.db.backup(dest)
+            except sqlite3.Error as exc:
+                return self.error(exc)
             self.statusBar().showMessage('Copia creada')
     def closeEvent(self,e):
         if self.worker and self.worker.isRunning():e.ignore();return
         if self.db:self.db.close()
         e.accept()
 if __name__=='__main__':
-    app=QApplication(sys.argv); w=Window();w.show();sys.exit(app.exec())
+    app=QApplication(sys.argv)
+    if '--verificar-paquete' in sys.argv:
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            settings=QSettings(str(Path(tmp)/'test.ini'), QSettings.Format.IniFormat)
+            w=Window(settings); w.attach(str(Path(tmp)/'prueba.sqlite')); w.show(); app.processEvents()
+            results = diagnostics(w.path)
+            ok=w.db is not None and all(result[1] for result in results)
+            if not ok:
+                errors = '\n'.join(f'{name}: {detail}' for name, passed, detail in results if not passed)
+                Path(sys.executable).with_name('diagnostico-paquete.txt').write_text(errors, encoding='utf-8')
+            w.close()
+        sys.exit(0 if ok else 1)
+    w=Window();w.show();sys.exit(app.exec())
