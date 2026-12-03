@@ -4,7 +4,7 @@ from pathlib import Path
 from defusedxml.ElementTree import iterparse
 from pymarc import MARCReader, Record, Field, Subfield, XMLWriter
 from rapidfuzz import fuzz
-from subject_review import compound_subject, subject_decision, subject_suggestions, save_subject_review, export_subject_proposals
+from subject_review import compound_subject, subject_decision, subject_suggestions, save_subject_review, export_subject_proposals, save_subject_batch, preview_subject, suggested_text, SUBDIVISION_LABELS, name_match
 
 TYPES = {'100':'Personas','110':'Entidades','111':'Congresos','130':'Titulos uniformes','148':'Cronologicos','150':'Materias','151':'Geograficos','155':'Genero y forma'}
 MAP = {str(t):str(a) for a,ts in [(100,[100,600,700,800]),(110,[110,610,710,810]),(111,[111,611,711,811]),(130,[130,630,730,830,240]),(148,[648]),(150,[650]),(151,[651]),(155,[655])] for t in ts}
@@ -29,6 +29,7 @@ def connect(path):
         subdivisions TEXT NOT NULL DEFAULT '[]',
         note TEXT NOT NULL DEFAULT ''
     );
+    CREATE INDEX IF NOT EXISTS subject_person ON subject_reviews(person);
     CREATE TABLE IF NOT EXISTS history(id INTEGER PRIMARY KEY, stamp TEXT DEFAULT CURRENT_TIMESTAMP, candidate INTEGER, old TEXT);
     """)
     db.create_function('norm',1,norm)
@@ -110,7 +111,13 @@ def undo(db):
     if not row:return False
     old=unpack(row['old'])
     with db:
-        if old.get('_subject_review_event'):
+        if old.get('_subject_batch_event'):
+            for entry in old['entries']:
+                db.execute('DELETE FROM subject_reviews WHERE candidate=?',(entry['id'],))
+                previous=entry['previous']
+                if previous:
+                    db.execute('INSERT INTO subject_reviews(candidate,decision,person,subdivisions,note) VALUES(?,?,?,?,?)',(previous['candidate'],previous['decision'],previous['person'],previous['subdivisions'],previous['note']))
+        elif old.get('_subject_review_event'):
             db.execute('DELETE FROM subject_reviews WHERE candidate=?',(old['id'],))
             previous=old['_subject_review']
             if previous:
