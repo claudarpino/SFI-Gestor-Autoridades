@@ -1,6 +1,8 @@
 import sys, os, sqlite3, json
 from pathlib import Path
-from PySide6.QtCore import Qt, QThread, Signal, QSettings
+from PySide6.QtCore import Qt, QThread, Signal, QSettings, QUrl
+from PySide6.QtGui import QDesktopServices
+from urllib.parse import urlsplit, urlencode
 from PySide6.QtWidgets import *
 from core import *
 class Worker(QThread):
@@ -14,7 +16,7 @@ class Worker(QThread):
 class Window(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle('SFI — Gestor de Autoridades 0.1.1')
+        self.setWindowTitle('SFI — Gestor de Autoridades 0.2.0')
         self.resize(1240,800); self.db=None; self.path=None; self.offset=0; self.worker=None; self.extra=False
         self.settings=QSettings('SFI','Autoridades')
         root=QWidget(); self.setCentralWidget(root); layout=QHBoxLayout(root)
@@ -34,7 +36,32 @@ class Window(QMainWindow):
         for title,fn in [('Anterior',lambda:self.page(-1)),('Siguiente',lambda:self.page(1)),('Editar / validar',self.change),('Variantes',self.similar),('Registros',self.detail),('Revisar materia',self.review_subject),('Fusionar',self.merge),('Deshacer',self.undo),('CSV',self.csv),('MARC',self.marc)]:
             b=QPushButton(title); b.clicked.connect(fn); actions.addWidget(b)
         self.tabs=QTabWidget(); main.addWidget(self.tabs,2)
-        self.details=QPlainTextEdit(); self.details.setReadOnly(True); self.tabs.addTab(self.details,'Registros asociados')
+        self.details=QPlainTextEdit(); self.details.setReadOnly(True)
+        self.details.setMaximumHeight(85)
+        records_panel=QWidget(); rp=QVBoxLayout(records_panel);rp.addWidget(self.details)
+        self.records_table=QTableWidget(0,7)
+        self.records_table.setHorizontalHeaderLabels(['ID Koha','Control 001','Título','Campo','Inventario / código de barras (952$p)','Signatura (952$o)','Encabezamiento original'])
+        self.records_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.records_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.records_table.horizontalHeader().setSectionResizeMode(2,QHeaderView.ResizeMode.Stretch)
+        self.records_table.setColumnWidth(4,220);self.records_table.setColumnWidth(6,250)
+        rp.addWidget(self.records_table,1)
+        tools=QHBoxLayout();rp.addLayout(tools)
+        for label,fn in [('Abrir en Koha',self.open_koha),('Configurar URL Koha',self.configure_koha),('Ver ejemplares / MARC',self.record_info)]:
+            b=QPushButton(label);b.clicked.connect(fn);tools.addWidget(b)
+        self.records_table.cellDoubleClicked.connect(lambda *_:self.open_koha())
+        self.tabs.addTab(records_panel,'Registros asociados')
+        self.related_table=QTableWidget(0,5);self.related_table.setHorizontalHeaderLabels(['ID materia','Encabezamiento','Subdivisión propuesta','Apariciones','Estado'])
+        self.related_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.related_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.related_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.related_table.horizontalHeader().setSectionResizeMode(1,QHeaderView.ResizeMode.Stretch)
+        related_panel=QWidget();rl=QVBoxLayout(related_panel);rl.addWidget(QLabel('Coincidencias textuales: verificar identidad y subdivisiones antes de confirmar.'))
+        rl.addWidget(self.related_table)
+        rb=QHBoxLayout();rl.addLayout(rb)
+        for label,fn in [('Buscar materias de esta persona',self.find_related),('Revisar seleccionadas',self.review_group)]:
+            b=QPushButton(label);b.clicked.connect(fn);rb.addWidget(b)
+        self.tabs.addTab(related_panel,'Materias relacionadas')
         self.variants=QPlainTextEdit(); self.variants.setReadOnly(True); self.tabs.addTab(self.variants,'Variantes y revisión')
         b=QPushButton('Exportar propuestas 600 (CSV)'); b.clicked.connect(self.export_subjects); main.addWidget(b)
         self.nav.currentRowChanged.connect(self.reset); self.search.textChanged.connect(self.reset); self.status.currentIndexChanged.connect(self.reset); self.table.itemSelectionChanged.connect(self.detail)
@@ -74,7 +101,7 @@ class Window(QMainWindow):
         n=d.execute('SELECT count(*) FROM records').fetchone()[0]
         stats=d.execute('SELECT status,count(*) FROM candidates GROUP BY status').fetchall()
         self.summary.setText(f'Proyecto: {Path(self.path).name}  |  Registros: {n:,}  |  '+'  |  '.join(f'{a}: {b:,}' for a,b in stats))
-        self.table.setRowCount(0); self.details.clear(); self.variants.clear(); q=norm(self.search.text())
+        self.table.setRowCount(0); self.details.clear(); self.variants.clear(); self.records_table.setRowCount(0); self.related_table.setRowCount(0); q=norm(self.search.text())
         self.extra=nav in ('Editoriales','Series','Analiticas','Auditoria')
         if nav=='Auditoria':
             rows=d.execute('SELECT level,count(*) FROM records GROUP BY level').fetchall()
@@ -104,30 +131,119 @@ class Window(QMainWindow):
         except ValueError:return None
     def detail(self):
         id=self.selected()
+        self.records_table.setRowCount(0);self.related_table.setRowCount(0)
+        self.details.clear()
         if id is None:return
         r=self.db.execute('SELECT * FROM candidates WHERE id=?',(id,)).fetchone()
-        rows=self.db.execute('SELECT r.bib,r.control,r.title,o.tag,o.field FROM occurrences o JOIN records r ON r.id=o.record WHERE candidate=? LIMIT 300',(id,))
-        self.tabs.setCurrentIndex(0)
-        self.variants.clear()
-        self.details.setPlainText('Original: '+display(r['original'])+'\nNota: '+r['note']+'\n\n'+ '\n'.join(f"Koha {a} | 001 {b} | {c} | {e} {f}" for a,b,c,e,f in rows))
+        ids=(id,id)
+        counts=self.db.execute('SELECT tag,count(*) FROM occurrences WHERE candidate IN (SELECT id FROM candidates WHERE id=? OR target=?) GROUP BY tag ORDER BY tag',ids).fetchall()
+        total=sum(n for _,n in counts)
+        distinct=self.db.execute('SELECT count(DISTINCT record) FROM occurrences WHERE candidate IN (SELECT id FROM candidates WHERE id=? OR target=?)',ids).fetchone()[0]
+        self.tabs.setCurrentIndex(0);self.variants.clear()
+        self.details.setPlainText(display(r['heading'])+' | '+str(distinct)+' registros / '+str(total)+' apariciones | '+ ' · '.join(f'{t}: {n}' for t,n in counts)+'\nNota: '+r['note']+'\nInventarios del XML importado (no datos en tiempo real).')
+        rows=self.db.execute('SELECT r.id,r.bib,r.control,r.title,r.fields,o.tag,o.field FROM occurrences o JOIN records r ON r.id=o.record WHERE o.candidate IN (SELECT id FROM candidates WHERE id=? OR target=?) ORDER BY r.id,o.tag',ids)
+        self.records_table.setSortingEnabled(False)
+        for rec in rows:
+            fs=unpack(rec['fields']); items=[ss for t,_,__,ss in fs if t=='952']
+            inventories=values(fs,'952','p');signatures=values(fs,'952','o')
+            tag,i1,i2,ss=unpack(rec['field'])
+            vals=[rec['bib'],rec['control'],rec['title'],tag,'; '.join(inventories) if inventories else ('Sin inventario informado' if items else 'Sin ejemplar en XML'),'; '.join(signatures),tag+' '+i1+i2+' '+display(pack(ss))]
+            i=self.records_table.rowCount();self.records_table.insertRow(i)
+            for j,v in enumerate(vals):
+                cell=QTableWidgetItem(str(v or ''));cell.setToolTip(str(v or ''));cell.setData(Qt.ItemDataRole.UserRole,rec['id']);self.records_table.setItem(i,j,cell)
+        self.records_table.setSortingEnabled(True)
+    def configure_koha(self):
+        url,ok=QInputDialog.getText(self,'Koha','URL base de la interfaz del personal:',text=self.settings.value('koha_url','http://biblioteca-intra.mydnsname.org'))
+        if ok:
+            p=urlsplit(url.strip())
+            if p.scheme not in ('http','https') or not p.hostname or p.username or p.password or p.query or p.fragment:return self.error('URL HTTP o HTTPS inválida')
+            self.settings.setValue('koha_url',url.strip().rstrip('/'))
+    def open_koha(self):
+        i=self.records_table.currentRow()
+        cell=self.records_table.item(i,0) if i>=0 else None
+        if not cell or not cell.text().isdigit():return self.error('Seleccionar un registro con ID Koha válido.')
+        base=self.settings.value('koha_url','http://biblioteca-intra.mydnsname.org').rstrip('/')
+        QDesktopServices.openUrl(QUrl(base+'/cgi-bin/koha/catalogue/detail.pl?'+urlencode({'biblionumber':cell.text()})))
+    def record_info(self):
+        i=self.records_table.currentRow();cell=self.records_table.item(i,0) if i>=0 else None
+        if not cell:return self.error('Seleccionar un registro.')
+        r=self.db.execute('SELECT * FROM records WHERE id=?',(cell.data(Qt.ItemDataRole.UserRole),)).fetchone()
+        dlg=QDialog(self);dlg.setWindowTitle('Ejemplares y MARC — '+str(r['bib']));dlg.resize(900,650);l=QVBoxLayout(dlg)
+        e=QPlainTextEdit();e.setReadOnly(True)
+        fs=unpack(r['fields']);lines=[]
+        for t,i1,i2,ss in fs:
+            lines.append(t+' '+i1+i2+' '+(' '.join(v for c,v in ss) if t<'010' else display(pack(ss))))
+        e.setPlainText(r['title']+'\n\n'+'\n'.join(lines));l.addWidget(e)
+        b=QPushButton('Cerrar');b.clicked.connect(dlg.accept);l.addWidget(b);dlg.exec()
     def change(self):
         id=self.selected()
         if id is None:return
         r=self.db.execute('SELECT * FROM candidates WHERE id=?',(id,)).fetchone()
-        if r['target'] is not None:return self.error('Deshacer fusion antes de editar')
-        dlg=QDialog(self); dlg.setWindowTitle('Validar encabezamiento'); l=QFormLayout(dlg)
-        h=QPlainTextEdit(json.dumps(unpack(r['heading']),ensure_ascii=False,indent=2)); l.addRow('Subcampos JSON',h)
-        note=QLineEdit(r['note']); l.addRow('Fuente / nota',note)
-        s=QComboBox(); s.addItems(['Pendiente','Aprobado','Descartado']); s.setCurrentText(r['status']);l.addRow('Estado',s)
-        buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel); buttons.accepted.connect(dlg.accept);buttons.rejected.connect(dlg.reject); l.addRow(buttons)
+        if r['target'] is not None:return self.error('Deshacer fusión antes de editar')
+        if compound_subject(r) and not subject_decision(self.db,id):return self.review_subject()
+        dlg=QDialog(self);dlg.setWindowTitle('Editor MARC21 — '+r['kind']);dlg.resize(650,440);l=QVBoxLayout(dlg)
+        grid=QTableWidget(0,2);grid.setHorizontalHeaderLabels(['Subcampo','Contenido']);grid.horizontalHeader().setSectionResizeMode(1,QHeaderView.ResizeMode.Stretch);l.addWidget(grid)
+        def add(code='a',value=''):
+            i=grid.rowCount();grid.insertRow(i);c=QComboBox();c.addItems(list(CODES[r['kind']]));c.setCurrentText(code);grid.setCellWidget(i,0,c);grid.setItem(i,1,QTableWidgetItem(value))
+        for c,v in unpack(r['heading']):add(c,v)
+        row=QHBoxLayout();l.addLayout(row)
+        b=QPushButton('Añadir subcampo');b.clicked.connect(lambda:add());row.addWidget(b)
+        b=QPushButton('Quitar subcampo');b.clicked.connect(lambda:grid.removeRow(grid.currentRow()) if grid.currentRow()>=0 else None);row.addWidget(b)
+        form=QFormLayout();l.addLayout(form)
+        note=QLineEdit(r['note']);form.addRow('Fuente / nota',note)
+        status=QComboBox();status.addItems(['Pendiente','Aprobado','Descartado']);status.setCurrentText(r['status']);form.addRow('Estado',status)
+        buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel);buttons.accepted.connect(dlg.accept);buttons.rejected.connect(dlg.reject);l.addWidget(buttons)
         if dlg.exec():
-            try:edit(self.db,id,pack(json.loads(h.toPlainText())),s.currentText(),note.text());self.refresh()
+            try:
+                heading=[[grid.cellWidget(i,0).currentText(),grid.item(i,1).text()] for i in range(grid.rowCount())]
+                edit(self.db,id,pack(heading),status.currentText(),note.text());self.refresh()
             except Exception as e:self.error(e)
+    def find_related(self):
+        from subject_review import _a,_key,_initials
+        id=self.selected()
+        if id is None:return
+        p=self.db.execute("SELECT * FROM candidates WHERE id=? AND kind='100' AND target IS NULL",(id,)).fetchone()
+        if not p:return self.error('Seleccionar una autoridad personal no fusionada.')
+        name=_a(p['heading']);exact=_key(name);initial=_initials(name)
+        self.related_table.setRowCount(0)
+        rows=self.db.execute("SELECT c.*, (SELECT count(*) FROM occurrences WHERE candidate=c.id) n FROM candidates c WHERE kind='150' AND target IS NULL AND (original LIKE '%-%' OR original LIKE '%–%' OR original LIKE '%—%')")
+        for r in rows:
+            if not compound_subject(r):continue
+            original=_a(r['original']);suffix=None
+            for m in re.finditer(r'[-–—]+',original):
+                prefix=original[:m.start()].strip()
+                if _key(prefix)==exact or (initial and _initials(prefix)==initial):
+                    suffix=original[m.end():].strip();break
+            if not suffix:continue
+            old=subject_decision(self.db,r['id'])
+            i=self.related_table.rowCount();self.related_table.insertRow(i)
+            for j,v in enumerate([r['id'],display(r['original']),suffix,r['n'],old['decision'] if old else 'Pendiente']):
+                self.related_table.setItem(i,j,QTableWidgetItem(str(v)))
+        self.tabs.setCurrentIndex(1)
+    def review_group(self):
+        person=self.selected()
+        if person is None:return
+        selected=sorted({x.row() for x in self.related_table.selectedIndexes()})
+        if not selected:return self.error('Seleccionar materias de la tabla.')
+        # A group review confirms each subdivision and identity separately.
+        for i in selected:
+            mid=int(self.related_table.item(i,0).text());suffix=self.related_table.item(i,2).text()
+            dlg=QDialog(self);dlg.setWindowTitle('Revisar propuesta 600');l=QFormLayout(dlg)
+            label=QLabel(self.related_table.item(i,1).text());label.setWordWrap(True);l.addRow('Materia',label)
+            p=self.db.execute('SELECT heading FROM candidates WHERE id=?',(person,)).fetchone();l.addRow('Persona',QLabel(display(p['heading'])))
+            code=QComboBox();code.addItems(['x','v','y','z']);l.addRow('Subdivisión',code)
+            value=QLineEdit(suffix);l.addRow('Texto',value)
+            note=QLineEdit();l.addRow('Fuente / nota',note)
+            b=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel);b.accepted.connect(dlg.accept);b.rejected.connect(dlg.reject);l.addRow(b)
+            if not dlg.exec():continue
+            try:save_subject_review(self.db,mid,'personal',person,[[code.currentText(),value.text()]],note.text())
+            except Exception as e:self.error(e)
+        self.find_related()
     def similar(self):
         id=self.selected()
         if id is None:return
         r=self.db.execute('SELECT * FROM candidates WHERE id=?',(id,)).fetchone()
-        self.tabs.setCurrentIndex(1)
+        self.tabs.setCurrentWidget(self.variants)
         if compound_subject(r):
             hits=subject_suggestions(self.db,r)
             self.variants.setPlainText('No son variantes de autoridad. Usar Revisar materia.\n'+'\n'.join(f'ID {i} | {display(h)} | {sub} | {why}' for i,h,sub,why in hits))
