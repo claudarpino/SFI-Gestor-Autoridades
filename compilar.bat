@@ -8,11 +8,11 @@ if not exist .venv\Scripts\python.exe py -3 -m venv .venv
 if errorlevel 1 goto error
 .venv\Scripts\python.exe -m pip install -r requirements.txt pyinstaller
 if errorlevel 1 goto error
-.venv\Scripts\python.exe -m py_compile app.py core.py subject_review.py catalog_scan.py diagnostic.py
+.venv\Scripts\python.exe -m py_compile app.py core.py subject_review.py catalog_scan.py diagnostic.py advanced.py
 if errorlevel 1 goto error
-.venv\Scripts\python.exe -c "import subject_review; import catalog_scan; import diagnostic; import core; import app; print('Modulos OK')"
+.venv\Scripts\python.exe -c "import subject_review; import catalog_scan; import diagnostic; import advanced; import core; import app; print('Modulos OK')"
 if errorlevel 1 goto error
-.venv\Scripts\python.exe -m PyInstaller --noconfirm --clean --windowed --onedir --paths "%CD%" --hidden-import diagnostic --hidden-import catalog_scan --hidden-import subject_review --hidden-import core --name SFI-Autoridades app.py
+.venv\Scripts\python.exe -m PyInstaller --noconfirm --clean --windowed --onedir --paths "%CD%" --hidden-import advanced --hidden-import diagnostic --hidden-import catalog_scan --hidden-import subject_review --hidden-import core --name SFI-Autoridades app.py
 if errorlevel 1 goto error
 echo Ejecutable: dist\SFI-Autoridades\SFI-Autoridades.exe
 pause
