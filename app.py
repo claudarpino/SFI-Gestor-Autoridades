@@ -16,7 +16,7 @@ class Worker(QThread):
 class Window(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle('SFI — Gestor de Autoridades 0.2.0')
+        self.setWindowTitle('SFI — Gestor de Autoridades 0.2.1')
         self.resize(1240,800); self.db=None; self.path=None; self.offset=0; self.worker=None; self.extra=False
         self.settings=QSettings('SFI','Autoridades')
         root=QWidget(); self.setCentralWidget(root); layout=QHBoxLayout(root)
@@ -31,7 +31,7 @@ class Window(QMainWindow):
         filters=QHBoxLayout(); main.addLayout(filters)
         self.search=QLineEdit(); self.search.setPlaceholderText('Buscar encabezamiento, sin distinguir acentos'); filters.addWidget(self.search,1)
         self.status=QComboBox(); self.status.addItems(['Todos','Pendiente','Aprobado','Descartado','Fusionado']); filters.addWidget(self.status)
-        self.table=QTableWidget(0,5); self.table.setHorizontalHeaderLabels(['ID','Tipo','Encabezamiento','Apariciones','Estado']); self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows); self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection); self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers); self.table.horizontalHeader().setSectionResizeMode(2,QHeaderView.ResizeMode.Stretch); main.addWidget(self.table,3)
+        self.table=QTableWidget(0,5); self.table.setHorizontalHeaderLabels(['ID','Tipo','Encabezamiento','Apariciones','Estado']); self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows); self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection); self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers); self.table.horizontalHeader().setSectionResizeMode(2,QHeaderView.ResizeMode.Stretch); self.table.setColumnWidth(4,175); self.table.setWordWrap(True); main.addWidget(self.table,3)
         actions=QHBoxLayout(); main.addLayout(actions)
         for title,fn in [('Anterior',lambda:self.page(-1)),('Siguiente',lambda:self.page(1)),('Editar / validar',self.change),('Variantes',self.similar),('Registros',self.detail),('Revisar materia',self.review_subject),('Fusionar',self.merge),('Deshacer',self.undo),('CSV',self.csv),('MARC',self.marc)]:
             b=QPushButton(title); b.clicked.connect(fn); actions.addWidget(b)
@@ -56,10 +56,12 @@ class Window(QMainWindow):
         self.related_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.related_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.related_table.horizontalHeader().setSectionResizeMode(1,QHeaderView.ResizeMode.Stretch)
+        self.related_table.setColumnWidth(2,190);self.related_table.setWordWrap(True)
+        self.related_summary=QLabel('Seleccionar una persona y buscar materias relacionadas.')
         related_panel=QWidget();rl=QVBoxLayout(related_panel);rl.addWidget(QLabel('Coincidencias textuales: verificar identidad y subdivisiones antes de confirmar.'))
-        rl.addWidget(self.related_table)
+        rl.addWidget(self.related_summary);rl.addWidget(self.related_table)
         rb=QHBoxLayout();rl.addLayout(rb)
-        for label,fn in [('Buscar materias de esta persona',self.find_related),('Revisar seleccionadas',self.review_group)]:
+        for label,fn in [('Buscar materias de esta persona',self.find_related),('Seleccionar todas',self.related_table.selectAll),('Revisar seleccionadas',self.review_group)]:
             b=QPushButton(label);b.clicked.connect(fn);rb.addWidget(b)
         self.tabs.addTab(related_panel,'Materias relacionadas')
         self.variants=QPlainTextEdit(); self.variants.setReadOnly(True); self.tabs.addTab(self.variants,'Variantes y revisión')
@@ -212,33 +214,88 @@ class Window(QMainWindow):
             original=_a(r['original']);suffix=None
             for m in re.finditer(r'[-–—]+',original):
                 prefix=original[:m.start()].strip()
-                if _key(prefix)==exact or (initial and _initials(prefix)==initial):
+                if name_match(prefix,name):
                     suffix=original[m.end():].strip();break
             if not suffix:continue
             old=subject_decision(self.db,r['id'])
             i=self.related_table.rowCount();self.related_table.insertRow(i)
-            for j,v in enumerate([r['id'],display(r['original']),suffix,r['n'],old['decision'] if old else 'Pendiente']):
+            for j,v in enumerate([r['id'],display(r['original']),suffix,r['n'],('Revisada' if old['decision']=='personal' and old['person']==id else 'Revisada: otro destino') if old else 'Pendiente']):
                 self.related_table.setItem(i,j,QTableWidgetItem(str(v)))
+        self.related_table.resizeRowsToContents()
+        reviewed=sum(self.related_table.item(i,4).text()!='Pendiente' for i in range(self.related_table.rowCount()))
+        self.related_summary.setText(f'{self.related_table.rowCount()} materias relacionadas | {reviewed} revisadas | {self.related_table.rowCount()-reviewed} pendientes')
         self.tabs.setCurrentIndex(1)
     def review_group(self):
         person=self.selected()
         if person is None:return
         selected=sorted({x.row() for x in self.related_table.selectedIndexes()})
         if not selected:return self.error('Seleccionar materias de la tabla.')
-        # A group review confirms each subdivision and identity separately.
-        for i in selected:
-            mid=int(self.related_table.item(i,0).text());suffix=self.related_table.item(i,2).text()
-            dlg=QDialog(self);dlg.setWindowTitle('Revisar propuesta 600');l=QFormLayout(dlg)
-            label=QLabel(self.related_table.item(i,1).text());label.setWordWrap(True);l.addRow('Materia',label)
-            p=self.db.execute('SELECT heading FROM candidates WHERE id=?',(person,)).fetchone();l.addRow('Persona',QLabel(display(p['heading'])))
-            code=QComboBox();code.addItems(['x','v','y','z']);l.addRow('Subdivisión',code)
-            value=QLineEdit(suffix);l.addRow('Texto',value)
-            note=QLineEdit();l.addRow('Fuente / nota',note)
-            b=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel);b.accepted.connect(dlg.accept);b.rejected.connect(dlg.reject);l.addRow(b)
-            if not dlg.exec():continue
-            try:save_subject_review(self.db,mid,'personal',person,[[code.currentText(),value.text()]],note.text())
+        p=self.db.execute("SELECT * FROM candidates WHERE id=? AND kind='100' AND target IS NULL AND status<>'Descartado'",(person,)).fetchone()
+        if not p:return self.error('Seleccionar una persona válida.')
+        dlg=QDialog(self);dlg.setWindowTitle('Revisión masiva de materias — MARC21');dlg.resize(1160,730)
+        l=QVBoxLayout(dlg);l.addWidget(QLabel(display(p['heading'])))
+        info=QLabel('Verificar identidad, texto y tipo de subdivisión en cada fila. Las coincidencias son sugerencias. No se modifica Koha.');info.setWordWrap(True);l.addWidget(info)
+        controls=QHBoxLayout();l.addLayout(controls)
+        allbox=QCheckBox('Seleccionar todas');controls.addWidget(allbox)
+        count=QLabel();controls.addWidget(count,1)
+        table=QTableWidget(0,7);table.setHorizontalHeaderLabels(['Incluir','ID','Materia original','Usos','Tipo de subdivisión','Texto propuesto','Nota / fuente'])
+        table.setWordWrap(True);table.horizontalHeader().setSectionResizeMode(2,QHeaderView.ResizeMode.Stretch);table.horizontalHeader().setSectionResizeMode(5,QHeaderView.ResizeMode.Stretch)
+        for j,w in [(0,65),(1,65),(3,55),(4,170),(6,135)]:table.setColumnWidth(j,w)
+        l.addWidget(table,3)
+        preview=QPlainTextEdit();preview.setReadOnly(True);l.addWidget(QLabel('Vista previa MARC21 (variantes de campo por materia)'));l.addWidget(preview,2)
+        entries=[]
+        for source in selected:
+            mid=int(self.related_table.item(source,0).text())
+            old=subject_decision(self.db,mid)
+            # Existing multi-subdivision or other-target decisions require individual review to avoid loss.
+            if old and (old['decision']!='personal' or old['person']!=person or len(json.loads(old['subdivisions']))!=1):
+                continue
+            i=table.rowCount();table.insertRow(i)
+            check=QCheckBox();check.setChecked(not bool(old));table.setCellWidget(i,0,check)
+            original=self.related_table.item(source,1).text();uses=int(self.related_table.item(source,3).text())
+            for j,v in [(1,str(mid)),(2,original),(3,str(uses))]:
+                cell=QTableWidgetItem(v);cell.setFlags(cell.flags() & ~Qt.ItemFlag.ItemIsEditable);cell.setToolTip(v);table.setItem(i,j,cell)
+            code=QComboBox();code.addItem('Elegir tipo…','')
+            for k,v in SUBDIVISION_LABELS.items():code.addItem('$'+k+' — '+v,k)
+            val=QLineEdit(suggested_text(self.related_table.item(source,2).text()))
+            note=QLineEdit()
+            if old:
+                c,v=json.loads(old['subdivisions'])[0];code.setCurrentIndex(code.findData(c));val.setText(v);note.setText(old['note'])
+            table.setCellWidget(i,4,code);table.setCellWidget(i,5,val);table.setCellWidget(i,6,note)
+            entries.append((mid,uses,check,code,val,note))
+        if not entries:return self.error('Las materias seleccionadas tienen decisiones previas complejas; revisarlas individualmente.')
+        table.resizeRowsToContents()
+        skipped=len(selected)-len(entries)
+        if skipped:l.addWidget(QLabel(f'{skipped} materias con decisiones previas complejas omitidas; revisar individualmente.'))
+        buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Save|QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Save).setText('Guardar propuestas seleccionadas')
+        buttons.accepted.connect(dlg.accept);buttons.rejected.connect(dlg.reject);l.addWidget(buttons)
+        def update(*args):
+            active=[e for e in entries if e[2].isChecked()]
+            lines=[];valid=bool(active)
+            for mid,uses,ch,code,val,note in active:
+                c=code.currentData();v=val.text().strip()
+                if not c or not v:
+                    valid=False;lines.append(f'ID {mid}: elegir tipo y texto de subdivisión.');continue
+                try:lines.extend(f'ID {mid} | {line}' for line in preview_subject(self.db,mid,person,[[c,v]]))
+                except Exception as ex:valid=False;lines.append(str(ex))
+            count.setText(f'{len(active)} materias | {sum(e[1] for e in active)} apariciones')
+            preview.setPlainText('\n'.join(lines))
+            buttons.button(QDialogButtonBox.StandardButton.Save).setEnabled(valid)
+        def toggle(checked):
+            for e in entries:e[2].blockSignals(True);e[2].setChecked(checked);e[2].blockSignals(False)
+            update()
+        allbox.toggled.connect(toggle)
+        for mid,uses,ch,code,val,note in entries:
+            ch.toggled.connect(update);code.currentIndexChanged.connect(update);val.textChanged.connect(update)
+        allbox.blockSignals(True);allbox.setChecked(all(e[2].isChecked() for e in entries));allbox.blockSignals(False)
+        update()
+        if dlg.exec():
+            try:
+                batch=[(mid,[[code.currentData(),val.text().strip()]],note.text()) for mid,uses,ch,code,val,note in entries if ch.isChecked()]
+                n=save_subject_batch(self.db,person,batch)
+                self.find_related();QMessageBox.information(self,'SFI',f'{n} propuestas guardadas. Deshacer revierte el lote completo.')
             except Exception as e:self.error(e)
-        self.find_related()
     def similar(self):
         id=self.selected()
         if id is None:return
