@@ -67,7 +67,7 @@ class Window(QMainWindow):
         approve = QPushButton('Aprobar selección')
         approve.clicked.connect(self.approve_selection)
         actions.addWidget(approve)
-        for title,fn in [('Anterior',lambda:self.page(-1)),('Siguiente',lambda:self.page(1)),('Editar / validar',self.change),('Variantes',self.similar),('Registros',lambda:self.detail()),('Revisar materia',self.review_subject),('Fusionar',self.merge),('Deshacer',self.undo),('CSV',self.csv),('MARC',self.marc)]:
+        for title,fn in [('Anterior',lambda:self.page(-1)),('Siguiente',lambda:self.page(1)),('Editar / validar',self.change),('Variantes',self.similar),('Registros',self.expand_records),('Revisar materia',self.review_subject),('Fusionar',self.merge),('Deshacer',self.undo),('CSV',self.csv),('MARC',self.marc)]:
             b=QPushButton(title); b.clicked.connect(fn); actions.addWidget(b)
         self.tabs=QTabWidget(); main.addWidget(self.tabs,2)
         self.details=QPlainTextEdit(); self.details.setReadOnly(True)
@@ -95,6 +95,13 @@ class Window(QMainWindow):
             b=QPushButton(label);b.clicked.connect(fn);tools.addWidget(b)
         self.records_table.cellDoubleClicked.connect(lambda *_:self.open_koha())
         self.tabs.addTab(records_panel,'Registros asociados')
+        self.records_panel = records_panel
+        self.expand_button = QPushButton('Ampliar registros')
+        self.expand_button.clicked.connect(self.expand_records)
+        tools.addWidget(self.expand_button)
+        self.records_table.setColumnWidth(0, 75)
+        self.records_table.setColumnWidth(1, 85)
+        self.records_table.setColumnWidth(3, 60)
         self.related_table=QTableWidget(0,5);self.related_table.setHorizontalHeaderLabels(['ID materia','Encabezamiento','Subdivisión propuesta','Apariciones','Estado'])
         self.related_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.related_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
@@ -114,6 +121,29 @@ class Window(QMainWindow):
         self.nav.setCurrentRow(0); self.dark=False; self.theme()
         last=self.settings.value('project','')
         if last and Path(last).exists(): self.attach(last)
+    def expand_records(self):
+        if not self.selected():
+            return self.error('Seleccionar un encabezamiento primero.')
+        dialog = QDialog(self)
+        dialog.setWindowTitle('Registros asociados')
+        dialog.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint)
+        layout = QVBoxLayout(dialog)
+        self.tabs.removeTab(self.tabs.indexOf(self.records_panel))
+        layout.addWidget(self.records_panel, 1)
+        self.records_panel.show()
+        self.expand_button.hide()
+        close = QPushButton('Volver al listado')
+        close.clicked.connect(dialog.accept)
+        layout.addWidget(close)
+        try:
+            dialog.showMaximized()
+            dialog.exec()
+        finally:
+            self.tabs.insertTab(0, self.records_panel, 'Registros asociados')
+            self.tabs.setCurrentWidget(self.records_panel)
+            self.expand_button.show()
+            dialog.deleteLater()
+
     def error(self,e): QMessageBox.warning(self,'SFI',str(e))
     def attach(self,p):
         try:
