@@ -8,7 +8,7 @@ from series_group import analyze
 ABBREVIATIONS = {'col.': 'coleccion', 'colecc.': 'coleccion',
                  'bibl.': 'biblioteca', 'bibliot.': 'biblioteca',
                  'ed.': 'editorial'}
-NUMBER = re.compile(r'\s*[,;]\s*(?:n[.°º]|num\.?|numero|vol\.?|tomo)\s*(\d+[a-z]?)\s*$', re.I)
+NUMBER = re.compile(r'\s*[,;]\s*(?:n(?:\.?[°o]|\.)|num\.?|numero|vol\.?|tomo)\s*(\d+[a-z]?)\s*$', re.I)
 
 def signature(value):
     value = key(value)
@@ -17,10 +17,11 @@ def signature(value):
     return ' '.join(re.findall(r'\w+', value))
 
 def number_proposal(value):
-    match = NUMBER.search(key(value))
-    if match and value[:match.start()].strip():
+    normalized = key(value)
+    match = NUMBER.search(normalized)
+    if match and normalized[:match.start()].strip():
         # Normalization can change offsets; use the normalized title only as evidence.
-        return key(value)[:match.start()].strip(), match.group(1)
+        return normalized[:match.start()].strip(), match.group(1)
     return None
 
 def suggest(db, threshold=0.92):
