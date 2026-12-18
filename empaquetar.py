@@ -12,7 +12,7 @@ def main():
     subprocess.run([sys.executable, '-m', 'unittest', 'discover', '-v'], cwd=root, check=True)
     dist = root / 'dist'
     dist.mkdir(exist_ok=True)
-    build = Path(tempfile.mkdtemp(prefix='SFI-0.6.0-RC1-', dir=dist))
+    build = Path(tempfile.mkdtemp(prefix='SFI-0.6.0-RC2-', dir=dist))
     # Qt uses the Windows ICU runtime. Unrelated applications on PATH can supply
     # an identically named DLL with a different ABI.
     windows = Path(os.environ['SystemRoot'])
@@ -26,7 +26,7 @@ def main():
     exe = build / 'SFI-Autoridades' / 'SFI-Autoridades.exe'
     subprocess.run([str(exe), '--verificar-paquete'], check=True, timeout=120,
                    env={**os.environ, 'QT_QPA_PLATFORM': 'offscreen'})
-    archive = make_archive(str(build / 'SFI-Autoridades-0.6.0-RC1-Windows'), 'zip',
+    archive = make_archive(str(build / 'SFI-Autoridades-0.6.0-RC2-Windows'), 'zip',
                            root_dir=build, base_dir='SFI-Autoridades')
     print(archive)
 
