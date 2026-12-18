@@ -1,6 +1,9 @@
 """Interfaz de revisión local de series; no escribe en Koha."""
 import json
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import Qt, QThread, Signal, QUrl
+from PySide6.QtGui import QDesktopServices
+from urllib.parse import urlencode, urlsplit
+from series_display import clean_title, suspicious, publishers_for, catalog_titles, describe
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QLineEdit,
     QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView,
@@ -104,13 +107,20 @@ class SeriesDialog(QDialog):
         self.status=QComboBox()
         self.status.addItems(['Todos','Pendiente','Aprobada','Fusionada','Rechazada'])
         bar.addWidget(self.status)
-        self.table=QTableWidget(0,4)
-        self.table.setHorizontalHeaderLabels(['Serie original','Editorial / contexto','Apariciones','Estado'])
+        self.order=QComboBox()
+        self.order.addItems(['Título A–Z','Más apariciones','Menos apariciones','Posibles errores de migración'])
+        bar.addWidget(self.order)
+        self.table=QTableWidget(0,5)
+        self.table.setHorizontalHeaderLabels(['Serie original','Editorial / contexto','Apariciones','Estado','Alerta'])
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.horizontalHeader().setSectionResizeMode(0,QHeaderView.ResizeMode.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(1,QHeaderView.ResizeMode.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(1,QHeaderView.ResizeMode.Interactive)
+        self.table.setColumnWidth(1,320)
+        self.table.setColumnWidth(2,110)
+        self.table.setColumnWidth(3,110)
+        self.table.setColumnWidth(4,145)
         layout.addWidget(self.table,3)
         self.detail=QPlainTextEdit()
         self.detail.setReadOnly(True)
@@ -130,6 +140,7 @@ class SeriesDialog(QDialog):
                 self.actions.append(button)
         self.search.textChanged.connect(self.reset)
         self.status.currentIndexChanged.connect(self.reset)
+        self.order.currentIndexChanged.connect(self.reset)
         self.table.itemSelectionChanged.connect(self.show_detail)
         self.reload()
 
@@ -139,10 +150,20 @@ class SeriesDialog(QDialog):
     def reload(self):
         self.groups={}
         self.decisions={}
+        self.publishers={}
+        self.group_publishers={}
+        self.titles={}
+        self.source_count=0
+        self.missing_titles=0
         if self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='series_mentions'").fetchone():
             with self.db:
                 initialize(self.db)
             self.groups=inventory(self.db)
+            self.publishers={bib:json.loads(raw) for bib,raw in self.db.execute('SELECT bib,publishers FROM series_source')}
+            self.source_count=len(self.publishers)
+            self.missing_titles=sum(not key(t) for t, in self.db.execute('SELECT title FROM series_mentions'))
+            self.group_publishers={gid:publishers_for(rows,self.publishers) for gid,(_,rows) in self.groups.items()}
+            self.titles=catalog_titles(self.db)
             self.decisions={r[0]:list(r) for r in self.db.execute('SELECT gid,group_key,status,heading,target,note,revision FROM series_decisions')}
         self.reset()
 
@@ -159,22 +180,31 @@ class SeriesDialog(QDialog):
         query=key(self.search.text())
         matches=[]
         for gid,(group,rows) in self.groups.items():
-            publisher=' / '.join(group[0]) if len(group[0])==1 else 'Editorial sin resolver'
+            publisher=self.group_publishers.get(gid) or 'Sin editorial'
+            if len(group[0])!=1:
+                publisher+=' [sin resolver]'
             title=rows[0][2]
             label=labels[self.state(gid)]
             if query not in key(title+' '+publisher) or self.status.currentText() not in ('Todos',label):
                 continue
-            matches.append((gid,title,publisher,len(rows),label))
-        matches.sort(key=lambda r:(key(r[1]),r[0]))
+            alert='Posible migración' if suspicious(title) else ('Revisar puntuación' if clean_title(title)!=title.strip() else '')
+            if self.order.currentIndex()==3 and not suspicious(title):
+                continue
+            matches.append((gid,title,publisher,len(rows),label,alert))
+        mode=self.order.currentIndex()
+        matches.sort(key=lambda r:((-r[3] if mode==1 else r[3] if mode==2 else 0),key(r[1]),r[0]))
         self.offset=min(self.offset,max(0,(len(matches)-1)//200*200))
         self.visible=matches[self.offset:self.offset+200]
         self.table.blockSignals(True)
         self.table.setRowCount(0)
-        for i,(_,title,publisher,count,label) in enumerate(self.visible):
+        for i,(_,title,publisher,count,label,alert) in enumerate(self.visible):
             self.table.insertRow(i)
-            for j,v in enumerate((title,publisher,count,label)):
+            for j,v in enumerate((title,publisher,count,label,alert)):
                 self.table.setItem(i,j,QTableWidgetItem(str(v)))
-        self.summary.setText(f'{len(self.groups):,} grupos | {len(matches):,} coincidencias | {self.offset+1 if matches else 0}–{self.offset+len(self.visible)}')
+        reviewed=sum(self.state(gid)!='pending' for gid in self.groups)
+        percent=100*reviewed/len(self.groups) if self.groups else 0
+        alerts=sum(suspicious(rows[0][2]) for _,rows in self.groups.values())
+        self.summary.setText(f'{self.source_count:,} registros | {len(self.groups):,} grupos | Revisados: {reviewed:,} ({percent:.1f}%) | Posible migración: {alerts} | Sin título: {self.missing_titles}\n{len(matches):,} coincidencias | {self.offset+1 if matches else 0}–{self.offset+len(self.visible)}')
         self.table.blockSignals(False)
         self.detail.clear()
 
@@ -198,8 +228,7 @@ class SeriesDialog(QDialog):
             return
         gid=gids[0]
         group,rows=self.groups[gid]
-        original=self.db.execute('SELECT original FROM series_mentions WHERE bib=? AND ordinal=?',rows[0][:2]).fetchone()[0]
-        self.detail.setPlainText(json.dumps(json.loads(original),ensure_ascii=False,indent=2)+'\n'+str(self.decisions.get(gid) or 'Pendiente'))
+        self.detail.setPlainText(describe(self.db,rows,self.decisions.get(gid),self.group_publishers.get(gid,'')))
 
     def records(self):
         try:
@@ -208,17 +237,33 @@ class SeriesDialog(QDialog):
             dialog.setWindowTitle('Registros asociados — series')
             dialog.resize(1100,720)
             layout=QVBoxLayout(dialog)
-            table=QTableWidget(0,4)
-            table.setHorizontalHeaderLabels(['ID bibliográfico','Campo','Título original','Numeración'])
+            table=QTableWidget(0,5)
+            table.setHorizontalHeaderLabels(['ID Koha','Título del libro','Campo','Serie original','Numeración'])
+            table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
             table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-            table.horizontalHeader().setSectionResizeMode(2,QHeaderView.ResizeMode.Stretch)
+            table.horizontalHeader().setSectionResizeMode(1,QHeaderView.ResizeMode.Stretch)
+            table.setColumnWidth(3,280)
             layout.addWidget(table)
             for bib,ordinal,title in self.groups[gid][1]:
                 raw=json.loads(self.db.execute('SELECT original FROM series_mentions WHERE bib=? AND ordinal=?',(bib,ordinal)).fetchone()[0])
                 i=table.rowCount()
                 table.insertRow(i)
-                for j,v in enumerate((bib,raw['tag'],title,' / '.join(raw['numbers']))):
+                for j,v in enumerate((bib,self.titles.get(bib,'No disponible en catálogo local'),raw['tag'],title,' / '.join(raw['numbers']))):
                     table.setItem(i,j,QTableWidgetItem(v))
+            def open_record():
+                cell=table.item(table.currentRow(),0)
+                if not cell or not cell.text().isdigit():
+                    return self.error('Seleccionar un registro Koha válido')
+                base=self.parent().settings.value('koha_url','http://biblioteca-intra.mydnsname.org').rstrip('/')
+                parsed=urlsplit(base)
+                if parsed.scheme not in ('http','https') or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
+                    return self.error('Configurar una URL Koha válida')
+                QDesktopServices.openUrl(QUrl(base+'/cgi-bin/koha/catalogue/detail.pl?'+urlencode({'biblionumber':cell.text()})))
+            button=QPushButton('Abrir en Koha')
+            button.clicked.connect(open_record)
+            layout.addWidget(button)
+            dialog.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint)
+            dialog.showMaximized()
             dialog.exec()
         except Exception as exc:
             self.error(exc)
@@ -246,6 +291,8 @@ class SeriesDialog(QDialog):
             return json.loads(old[3])
         if group[1]!='490' or group[4] or group[5] or len(group[0])!=1:
             raise ValueError('Grupo complejo: usar Editar / aprobar')
+        if suspicious(rows[0][2]) or clean_title(rows[0][2])!=rows[0][2].strip():
+            raise ValueError('Título con alerta o puntuación residual: revisar individualmente')
         return [['a',rows[0][2]]]
 
     def approve(self):
@@ -260,7 +307,7 @@ class SeriesDialog(QDialog):
             group,rows=self.groups[gid]
             old=self.decisions.get(gid)
             raw=json.loads(self.db.execute('SELECT original FROM series_mentions WHERE bib=? AND ordinal=?',rows[0][:2]).fetchone()[0])
-            initial=json.loads(old[3]) if old and old[2]=='approved' else [['a',rows[0][2]]]+raw['parts']
+            initial=json.loads(old[3]) if old and old[2]=='approved' else [['a',clean_title(rows[0][2]) or rows[0][2]]]+raw['parts']
             dialog=HeadingDialog(initial,self)
             if dialog.exec()==QDialog.DialogCode.Accepted:
                 self.commit([self.change(gid,'approved',dialog.heading)])
