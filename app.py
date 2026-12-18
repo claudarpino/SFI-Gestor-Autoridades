@@ -42,7 +42,7 @@ class AdvancedWorker(QThread):
 class Window(QMainWindow):
     def __init__(self, settings=None):
         super().__init__()
-        self.setWindowTitle('SFI — Gestor de Autoridades 0.6.0 RC1')
+        self.setWindowTitle('SFI — Gestor de Autoridades 0.6.0 RC2')
         self.resize(1240,800); self.db=None; self.path=None; self.offset=0; self.worker=None; self.extra=False
         self.settings=settings if settings is not None else QSettings('SFI','Autoridades')
         root=QWidget(); self.setCentralWidget(root); layout=QHBoxLayout(root)
