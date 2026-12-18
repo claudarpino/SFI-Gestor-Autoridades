@@ -57,6 +57,9 @@ class Window(QMainWindow):
             button = QPushButton(label)
             button.clicked.connect(action)
             side.addWidget(button)
+        button = QPushButton('Series y subseries')
+        button.clicked.connect(self.series_ui)
+        side.addWidget(button)
         self.summary=QLabel('Crear o abrir un proyecto SQLite'); self.summary.setWordWrap(True); main.addWidget(self.summary)
         filters=QHBoxLayout(); main.addLayout(filters)
         self.search=QLineEdit(); self.search.setPlaceholderText('Buscar encabezamiento, sin distinguir acentos'); filters.addWidget(self.search,1)
@@ -121,6 +124,19 @@ class Window(QMainWindow):
         self.nav.setCurrentRow(0); self.dark=False; self.theme()
         last=self.settings.value('project','')
         if last and Path(last).exists(): self.attach(last)
+    def series_ui(self):
+        if not self.db or not self.path:
+            return self.error('Crear o abrir un proyecto primero.')
+        if self.worker and self.worker.isRunning():
+            return self.error('Hay una importación en curso.')
+        from series_ui import SeriesDialog
+        try:
+            dialog = SeriesDialog(self.db, self.path, self)
+            dialog.showMaximized()
+            dialog.exec()
+        except Exception as exc:
+            self.error(exc)
+
     def expand_records(self):
         if not self.selected():
             return self.error('Seleccionar un encabezamiento primero.')
