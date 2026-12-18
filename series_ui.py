@@ -44,7 +44,28 @@ class HeadingDialog(QDialog):
         self.table.insertRow(i)
         combo=QComboBox()
         for c,label in [('a','Título'),('n','Número de parte'),('p','Nombre de parte'),('d','Fecha'),('f','Fecha de obra'),('g','Información adicional'),('k','Forma'),('l','Idioma'),('m','Medio de ejecución'),('o','Arreglo'),('r','Tonalidad'),('s','Versión')]:
-            combo.addItem('
+            combo.addItem(chr(36)+c+' — '+label,c)
+        combo.setCurrentIndex(combo.findData(code))
+        self.table.setCellWidget(i,0,combo)
+        self.table.setItem(i,1,QTableWidgetItem(value))
+
+    def remove(self):
+        row=self.table.currentRow()
+        if row>=0:
+            self.table.removeRow(row)
+
+    def confirm(self):
+        heading=[[self.table.cellWidget(i,0).currentData(),self.table.item(i,1).text().strip()] for i in range(self.table.rowCount())]
+        try:
+            validate_heading(heading)
+        except ValueError as exc:
+            QMessageBox.warning(self,'Encabezamiento',str(exc))
+            return
+        self.heading=heading
+        self.accept()
+
+
+class ImportWorker(QThread):
     progress=Signal(int)
     result=Signal(str)
     def __init__(self,path,source,parent=None):
