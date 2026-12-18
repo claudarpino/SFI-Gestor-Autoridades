@@ -42,7 +42,7 @@ class AdvancedWorker(QThread):
 class Window(QMainWindow):
     def __init__(self, settings=None):
         super().__init__()
-        self.setWindowTitle('SFI — Gestor de Autoridades 0.5.1')
+        self.setWindowTitle('SFI — Gestor de Autoridades 0.6.0 RC1')
         self.resize(1240,800); self.db=None; self.path=None; self.offset=0; self.worker=None; self.extra=False
         self.settings=settings if settings is not None else QSettings('SFI','Autoridades')
         root=QWidget(); self.setCentralWidget(root); layout=QHBoxLayout(root)
@@ -822,7 +822,13 @@ if __name__=='__main__':
         with tempfile.TemporaryDirectory() as tmp:
             settings=QSettings(str(Path(tmp)/'test.ini'), QSettings.Format.IniFormat)
             w=Window(settings); w.attach(str(Path(tmp)/'prueba.sqlite')); w.show(); app.processEvents()
+            from series_ui import SeriesDialog, HeadingDialog
+            series = SeriesDialog(w.db, w.path, w)
+            editor = HeadingDialog([['a','Serie ficticia']], series)
+            editor.confirm()
+            series.close()
             results = diagnostics(w.path)
+            results = list(results) + [('Editor de series', editor.heading == [['a','Serie ficticia']], 'Validación visual de encabezamiento')]
             ok=w.db is not None and all(result[1] for result in results)
             if not ok:
                 errors = '\n'.join(f'{name}: {detail}' for name, passed, detail in results if not passed)
